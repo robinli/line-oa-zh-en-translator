@@ -84,9 +84,11 @@ it("preserves uncertainty and never repeats a timed-out direct request", async (
   expect(s.send).toHaveBeenCalledTimes(1); expect(s.row("one")).toMatchObject({providerStatus: "provider_unknown", telemetry: {apiCalled: "unknown"}});
   expect(JSON.stringify(s.row("one"))).not.toContain("PRIVATE CONTENT");
 });
-it("does not send a returned translation when provider completion persistence failed", async () => {
+it("sends a returned translation before provider completion persistence can fail", async () => {
   const s = setup(); s.store.fail = "finish"; await s.call([s.event("one")]); await s.call([s.event("one")]);
-  expect(s.send).toHaveBeenCalledTimes(1); expect(s.row("one").telemetry.apiCalled).toBe(true); expect(s.deps.replier.replyText).toHaveBeenCalledExactlyOnceWith("PRIVATE", "🚧");
+  expect(s.send).toHaveBeenCalledTimes(1); expect(s.row("one").telemetry.apiCalled).toBe(true);
+  expect(s.deps.replier.replyText).toHaveBeenCalledExactlyOnceWith("PRIVATE", "Loading is scheduled for 1 p.m. next Wednesday.");
+  expect(s.row("one").deliveryStatus).toBe("delivery_started");
 });
 it("does not compensate or repeat an accepted LINE reply after completion persistence failed", async () => {
   const s = setup(); s.store.fail = "delivery"; await s.call([s.event("one")]); await s.call([s.event("one")]);
@@ -137,7 +139,8 @@ it("retains rejected raw output and attempted input on timeout without promoting
 });
 it("keeps captured output even when the following provider completion write fails", async () => {
   const s = setup(); s.store.fail = "finish"; await s.call([s.event("finish")]); const completion = s.complete.mock.calls[0]![1];
-  expect(completion.nmtOutputContents).toEqual({translations: ["Loading is scheduled for 1 p.m. next Wednesday."]}); expect(completion.translatedText).toBeNull(); expect(completion.replyText).toBe("🚧");
+  expect(completion.nmtOutputContents).toEqual({translations: ["Loading is scheduled for 1 p.m. next Wednesday."]});
+  expect(completion.translatedText).toBe("Loading is scheduled for 1 p.m. next Wednesday."); expect(completion.replyText).toBe(completion.translatedText);
 });
 it("captures available audio transcript translation without another recognition call", async () => {
   const s = setup(); const event = {...s.event("audio"), message: {type: "audio", id: "audio", duration: 1000, contentProvider: {type: "line"}}};

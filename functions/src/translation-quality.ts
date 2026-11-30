@@ -2,13 +2,15 @@ import {withinTime, remainingTimeout, assertDeadlineActive} from "./translation-
 import type {WebhookDependencies} from "./webhook.js";
 import type {QualityCompletion, QualityConfig, QualityOriginal} from "./translation-quality-store.js";
 import {isQualityGroupId, qualityGroupName} from "./translation-quality-store.js";
+import {safeEventFailureDiagnostic} from "./webhook-diagnostics.js";
 
 export interface QualityTrace extends QualityCompletion {}
 export async function qualityOperation<T>(operation: () => Promise<T>, dependencies: WebhookDependencies, eventId?: string): Promise<T | undefined> {
   try {
     return await withinTime(operation, remainingTimeout(dependencies.solReviewEnabled ? dependencies.deadlineAtMs : undefined, 1500));
-  } catch {
-    dependencies.logger.error("Translation quality storage unavailable.", {reason: "quality_store_error", webhookEventId: eventId ?? null});
+  } catch (error) {
+    dependencies.logger.error("Translation quality storage unavailable.", {reason: "quality_store_error", webhookEventId: eventId ?? null,
+      ...safeEventFailureDiagnostic(error, dependencies.receivedAtMs, dependencies.deadlineAtMs)});
     return undefined;
   }
 }

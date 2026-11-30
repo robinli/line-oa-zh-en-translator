@@ -2,7 +2,7 @@ import {spawnSync} from "node:child_process";
 import {delimiter, dirname} from "node:path";
 
 const npmCli = process.env.npm_execpath;
-const checks = ["check", "test", "build", "test:nmt-tools", "test:quality-tools", "test:deploy-tools", "test:local-tools"];
+const checks = ["check", "test", "build", "test:dictionary-tools", "test:nmt-tools", "test:quality-tools", "test:deploy-tools", "test:local-tools"];
 
 if (process.versions.node.split('.')[0] !== '22') {
   console.error(`Node.js 22 is required; received ${process.version} (${process.execPath}). Use scripts/check-local.ps1 -NodePath <Node22 node.exe>.`);

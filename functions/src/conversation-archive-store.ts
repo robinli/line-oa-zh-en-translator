@@ -21,10 +21,13 @@ export class FirestoreConversationArchiveStore implements ConversationArchiveSto
     const messageRef = record.messageKey ? this.firestore.collection(ARCHIVE_MESSAGES).doc(record.messageKey) : null;
     return this.firestore.runTransaction(async tx => {
       const [config, group, previous, state] = await Promise.all([tx.get(this.firestore.doc(ARCHIVE_CONFIG)), tx.get(groupRef), tx.get(eventRef), messageRef ? tx.get(messageRef) : null]);
-      if (config.get("enabled") !== true || config.get("version") !== ARCHIVE_VERSION || !qualityDate(config.get("startedAt"))) throw new ArchivePersistenceError();
+      if (!config.exists) throw new ArchivePersistenceError("archive_config_missing");
+      if (config.get("enabled") !== true) throw new ArchivePersistenceError("archive_config_disabled");
+      if (config.get("version") !== ARCHIVE_VERSION) throw new ArchivePersistenceError("archive_config_version_mismatch");
+      if (!qualityDate(config.get("startedAt"))) throw new ArchivePersistenceError("archive_config_started_at_invalid");
       if (previous.exists) return state?.get("redacted") ? redactArchiveEvent(previous.data() as ArchiveEvent) : previous.data() as ArchiveEvent;
       const setting = group.get("recordingEnabled");
-      if (setting !== undefined && typeof setting !== "boolean") throw new ArchivePersistenceError();
+      if (setting !== undefined && typeof setting !== "boolean") throw new ArchivePersistenceError("archive_recording_setting_invalid");
       const enabling = record.eventType === "message" && record.sourceText?.trim() === "/開啟記錄" && record.senderUserId === ownerUserId;
       const unsend = record.eventType === "unsend" && Boolean(record.messageId);
       const jobRef = record.messageKey && (unsend || isArchiveAttachment(record)) ? this.firestore.collection(ARCHIVE_JOBS).doc(unsend ? `purge-${record.messageKey}-${record.id}` : `download-${record.messageKey}`) : null;
@@ -69,6 +72,13 @@ export class FirestoreConversationArchiveStore implements ConversationArchiveSto
         completedAt: completion.completedAt, ...(completion.sourceText ? {transcript: completion.sourceText} : {})}, {merge: true});
       if (record.messageKey && completion.sourceText) tx.set(this.firestore.collection(ARCHIVE_MESSAGES).doc(record.messageKey), {transcript: completion.sourceText}, {merge: true});
     }, {maxAttempts: 2});
+  }
+  async assertReplyAllowed(record: ArchiveEvent): Promise<void> {
+    if (record.redacted && record.eventType !== "unsend") throw new ArchiveRedactedError();
+    if (record.messageKey) {
+      const state = await this.firestore.collection(ARCHIVE_MESSAGES).doc(record.messageKey).get();
+      if (state.get("redacted") && record.eventType !== "unsend") throw new ArchiveRedactedError();
+    }
   }
   async prepareReply(record: ArchiveEvent, attempt: number, messages: readonly unknown[]): Promise<string> {
     const id = archiveKey(["reply", record.id, attempt]), ref = this.firestore.collection(ARCHIVE_EVENTS).doc(id);

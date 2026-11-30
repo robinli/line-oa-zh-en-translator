@@ -27,7 +27,9 @@ export interface DevEventOperation {
 }
 export interface OperationOwner {operationId: string; ownerAttempt: string; fence: 1}
 export interface DevEventOperationStore {
+  startDelivery?(owner: OperationOwner, status: DevEventOperation["translationStatus"]): Promise<void>;
   beginSolStage?(owner: OperationOwner, stage: SolStage, telemetry: OperationTelemetry): Promise<void>;
+  confirmSolStage?(owner: OperationOwner, record: SolReviewRecord): Promise<boolean>;
   claim(event: unknown): Promise<DevEventSession | null>;
   reserveProvider(owner: OperationOwner, category: NmtBudgetCategory, characters: number, telemetry: OperationTelemetry): Promise<void>;
   update(owner: OperationOwner, patch: Partial<Pick<DevEventOperation, "providerStatus" | "translationStatus" | "deliveryStatus" | "completedAt">>, telemetry: OperationTelemetry): Promise<void>;
@@ -75,6 +77,7 @@ export class DevEventSession {
   private readonly started: number;
   private readonly store: DevEventOperationStore;
   private deadlineAtMs?: number;
+  private readonly attemptedSolStages = new Set<SolStage>();
   public setDeadline(deadlineAtMs: number): void {this.deadlineAtMs = deadlineAtMs;}
   private control<T>(run: () => Promise<T>): Promise<T> {
     return this.deadlineAtMs === undefined ? run() : withinTime(run, remainingTimeout(this.deadlineAtMs, 2000));
@@ -84,8 +87,12 @@ export class DevEventSession {
       claim: event => store.claim(event),
       reserveProvider: (...args) => {const frozen = structuredClone(args); return this.control(() => store.reserveProvider(...frozen));},
       update: (...args) => {const frozen = structuredClone(args); return this.control(() => store.update(...frozen));},
+      ...(store.startDelivery ? {startDelivery: (owner: OperationOwner, status: DevEventOperation["translationStatus"]) =>
+        this.control(() => store.startDelivery!(structuredClone(owner), status))} : {}),
       ...(store.beginSolStage ? {beginSolStage: (...args: Parameters<NonNullable<DevEventOperationStore["beginSolStage"]>>) =>
         {const frozen = structuredClone(args); return this.control(() => store.beginSolStage!(...frozen));}} : {}),
+      ...(store.confirmSolStage ? {confirmSolStage: (owner: OperationOwner, record: SolReviewRecord) =>
+        withinTime(() => store.confirmSolStage!(structuredClone(owner), copySolReviewRecord(record)), remainingTimeout(this.deadlineAtMs, 1000))} : {}),
     };
     this.started = Date.parse(record.claimedAt);
     this.telemetry = structuredClone(record.telemetry);
@@ -110,43 +117,52 @@ export class DevEventSession {
   }
   public async providerFinished(outputCharacters: number): Promise<void> {
     Object.assign(this.telemetry, {apiCalled: true, outputCharacters});
-    // The provider response is already known, independently of the following control write.
+    // Completion metadata is buffered until after the LINE attempt.
     this.providerStatus = "provider_succeeded";
-    await this.store.update(this.owner, {providerStatus: "provider_succeeded"}, this.telemetry);
   }
   public async providerServiceError(): Promise<void> {
     this.telemetry.apiCalled = true; this.providerStatus = "service_error";
-    await this.store.update(this.owner, {providerStatus: "service_error"}, this.telemetry);
   }
   public async providerUnknown(): Promise<void> {
     this.telemetry.apiCalled = "unknown"; this.providerStatus = "provider_unknown";
-    await this.store.update(this.owner, {providerStatus: "provider_unknown"}, this.telemetry);
   }
   public async beginSolStage(stage: SolStage, record: SolReviewRecord): Promise<void> {
     if (!this.store.beginSolStage) throw new Error("sol_stage_store_unavailable");
+    if (this.attemptedSolStages.has(stage)) throw new Error("sol_stage_already_started");
+    this.attemptedSolStages.add(stage);
     this.telemetry.solReview = copySolReviewRecord(record);
-    await this.store.beginSolStage(this.owner, stage, this.telemetry);
+    try {await this.store.beginSolStage(this.owner, stage, this.telemetry);}
+    catch (error) {if (!await this.confirmSolStage(record)) throw error;}
   }
   public async finishSolStage(_stage: SolStage, record: SolReviewRecord): Promise<void> {
+    assertDeadlineActive();
     this.telemetry.solReview = copySolReviewRecord(record);
-    await this.store.update(this.owner, {}, this.telemetry);
   }
-  public async translation(status: DevEventOperation["translationStatus"]): Promise<void> {await this.store.update(this.owner, {translationStatus: status}, this.telemetry); this.translationStatus = status;}
-  public async deliver(run: () => Promise<void>): Promise<void> {
-    try {await this.store.update(this.owner, {deliveryStatus: "delivery_started"}, this.telemetry);}
+  private async confirmSolStage(record: SolReviewRecord): Promise<boolean> {
+    // Reconcile only this live owner's exact write. Never resume a redelivery or call a model twice.
+    try {return await this.store.confirmSolStage?.(this.owner, record) === true;} catch {return false;}
+  }
+  public async translation(status: DevEventOperation["translationStatus"]): Promise<void> {assertDeadlineActive(); this.translationStatus = status;}
+  public async deliver(run: () => Promise<void>, status: DevEventOperation["translationStatus"] = this.translationStatus): Promise<void> {
+    // Preserve the known result in the buffered summary even if the delivery fence fails.
+    this.translationStatus = status;
+    try {
+      if (this.store.startDelivery) await this.store.startDelivery(this.owner, status);
+      else await this.store.update(this.owner, {deliveryStatus: "delivery_started", translationStatus: status}, this.telemetry);
+    }
     catch (error) {this.telemetry.failureStage = "delivery_start"; this.telemetry.reason = "operation_store_error"; throw error;}
     this.deliveryStatus = "delivery_started";
     try {await this.timed("line", () => this.deadlineAtMs === undefined ? run() : withinTime(run, remainingTimeout(this.deadlineAtMs)));} catch (error) {
       this.deliveryStatus = "delivery_unknown"; this.telemetry.failureStage = "line"; this.telemetry.reason = "line_reply_error";
-      try {await this.store.update(this.owner, {deliveryStatus: "delivery_unknown"}, this.telemetry);} catch { /* Durable started already prevents another send. */ }
       throw error;
     }
     this.deliveryStatus = "sent";
-    // An accepted reply must never cause a compensating error reply when completion persistence fails.
-    try {await this.store.update(this.owner, {deliveryStatus: "sent"}, this.telemetry);} catch {this.deliveryStatus = "delivery_unknown"; this.telemetry.failureStage = "delivery_completion"; this.telemetry.reason = "operation_store_error";}
+    // Persist all completion metadata in complete(), after LINE has accepted the reply.
   }
   public async complete(): Promise<void> {
     this.duration("total", Date.now() - this.started);
-    await this.store.update(this.owner, {completedAt: new Date().toISOString()}, this.telemetry);
+    await this.store.update(this.owner, {completedAt: new Date().toISOString(), translationStatus: this.translationStatus,
+      ...(this.providerStatus === "not_started" ? {} : {providerStatus: this.providerStatus}),
+      ...(this.deliveryStatus === "not_attempted" ? {} : {deliveryStatus: this.deliveryStatus})}, this.telemetry);
   }
 }

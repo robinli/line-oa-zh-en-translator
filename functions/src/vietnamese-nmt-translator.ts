@@ -147,7 +147,7 @@ export class VietnameseNmtTranslator implements Translator {
           if (!range || seen.has(id) || manifest.occurrences[id]!.paragraph !== paragraphIndex) throw new NmtTranslationError();
           const original = text.slice(range.start, range.start + range.length);
           const decoded = decodeTransportHtml(match[2]!);
-          if (decoded !== original && (range.native || !matchesPreservedTermWhitespace(original, decoded))) throw new NmtTranslationError();
+          if (decoded !== original && (range.native || manifest.occurrences[id]!.reasons.some(reason => reason !== "preserved-phrase") || !matchesPreservedTermWhitespace(original, decoded, manifest.preservedTerms))) throw new NmtTranslationError();
           if (range.native) ranges.push({sourceStart: range.start, start: translatedText.length, length: original.length});
           placements.push({id: manifest.occurrences[id]!.id, paragraph: paragraphIndex, start: translatedText.length - paragraphStart, length: original.length});
           translatedText += original;
@@ -174,7 +174,7 @@ export class VietnameseNmtTranslator implements Translator {
         }
         translatedText += originalText.slice(position);
       }
-      if (seen.size !== protectedRanges.length || !translatedText.trim() || translatedText.length > 4500 || !hasSamePreservedTermCounts(text, translatedText)) {
+      if (seen.size !== protectedRanges.length || !translatedText.trim() || translatedText.length > 4500 || !hasSamePreservedTermCounts(text, translatedText, manifest.preservedTerms)) {
         throw new NmtTranslationError();
       }
       return {origin: contents.length ? "nmt" : "local", text: translatedText, ranges};

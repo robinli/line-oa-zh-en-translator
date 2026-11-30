@@ -45,6 +45,20 @@ class MemoryOperations implements DevEventOperationStore {
     if (loseProviderFinish && this.fail === "provider_finish_after") throw Error("synthetic acknowledgement lost");
   }
 }
+it("failure notification does not depend on a separate translation-status write, and still deduplicates", async () => {
+  const s = setup(); s.deps.solReviewEnabled = true;
+  s.send.mockRejectedValue(new Error("provider unavailable"));
+  const update = s.store.update.bind(s.store);
+  vi.spyOn(s.store, "update").mockImplementation(async (owner, patch, telemetry) => {
+    if (patch.translationStatus === "service_error" && patch.deliveryStatus !== "delivery_started") throw Error("standalone status unavailable");
+    return update(owner, patch, telemetry);
+  });
+  await s.call([event("failure-status")]); await s.call([event("failure-status")]);
+  expect(s.deps.replier.replyText).toHaveBeenCalledOnce();
+  expect(s.deps.replier.replyText).toHaveBeenCalledWith("PRIVATE TOKEN", "🚧", undefined, expect.any(Number));
+  expect(s.row("failure-status")).toMatchObject({translationStatus: "service_error", deliveryStatus: "delivery_started", completedAt: null});
+  expect(s.deps.logger.error).toHaveBeenCalledWith("DEV event completion unavailable.", expect.objectContaining({reason: "operation_completion_error"}));
+});
 const event = (id: string, text = "你好") => ({webhookEventId: id, type: "message", replyToken: "PRIVATE TOKEN", timestamp: 1000, source: {type: "group", groupId: "C" + "a".repeat(32), userId: "PRIVATE USER"}, message: {type: "text", id: "message-" + id, text}});
 function setup(mode: "zh-en" | "zh-vi" = "zh-en") {
   const store = new MemoryOperations();
@@ -148,12 +162,15 @@ it("malformed provider response is a known call followed by quality rejection", 
   expect(JSON.stringify(s.row("malformed"))).not.toContain("PRIVATE OUTPUT");
 });
 
-it.each(["provider_finish_before", "provider_finish_after"] as const)("preserves known provider success after %s without another provider call", async failure => {
+it.each(["provider_finish_before", "provider_finish_after"] as const)("delivers the known translation before %s and never repeats provider or LINE", async failure => {
   const s = setup();s.store.fail = failure;
   await s.call([event("finish")]);await s.call([event("finish")]);
   expect(s.send).toHaveBeenCalledTimes(1);
-  expect(s.row("finish")).toMatchObject({providerStatus: failure === "provider_finish_before" ? "provider_started" : "provider_succeeded", translationStatus: "service_error", telemetry: {apiCalled: true, failureStage: "provider_completion", reason: "operation_store_error", outputCharacters: 24}});
-  expect(s.deps.replier.replyText).toHaveBeenCalledExactlyOnceWith("PRIVATE TOKEN", "🚧");
+  expect(s.row("finish")).toMatchObject({providerStatus: failure === "provider_finish_before" ? "provider_started" : "provider_succeeded",
+    translationStatus: "validated", deliveryStatus: failure === "provider_finish_before" ? "delivery_started" : "sent",
+    telemetry: {apiCalled: true, failureStage: null, reason: null, outputCharacters: 24}});
+  expect(Boolean(s.row("finish").completedAt)).toBe(failure === "provider_finish_after");
+  expect(s.deps.replier.replyText).toHaveBeenCalledExactlyOnceWith("PRIVATE TOKEN", "Hello");
 });
 it("counts null response items safely and rejects them as quality after a known call", async () => {
   const s = setup();s.send.mockResolvedValue([{glossaryTranslations: [null]}] as never);
@@ -186,8 +203,10 @@ it("keeps known provider response in telemetry when its completion phase cannot 
   s.store.update = async (owner, patch, telemetry) => {if (patch.providerStatus === "provider_succeeded") throw Error("persistent completion write failure"); await update(owner, patch, telemetry);};
   await s.call([event("completion-blocked")]);await s.call([event("completion-blocked")]);
   expect(s.send).toHaveBeenCalledTimes(1);
-  expect(s.row("completion-blocked")).toMatchObject({providerStatus: "provider_started", translationStatus: "service_error", telemetry: {apiCalled: true, outputCharacters: 24, failureStage: "provider_completion", reason: "operation_store_error"}});
-  expect(s.row("completion-blocked").completedAt).toBeTruthy();
+  expect(s.row("completion-blocked")).toMatchObject({providerStatus: "provider_started", translationStatus: "validated", deliveryStatus: "delivery_started",
+    telemetry: {apiCalled: true, outputCharacters: 24, failureStage: null, reason: null}});
+  expect(s.row("completion-blocked").completedAt).toBeNull();
+  expect(s.deps.replier.replyText).toHaveBeenCalledExactlyOnceWith("PRIVATE TOKEN", "Hello");
 });
 
 it("generates Fine locally through webhook with recording off, zero ledger and durable delivery deduplication", async () => {

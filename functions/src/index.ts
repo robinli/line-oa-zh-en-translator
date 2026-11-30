@@ -26,15 +26,20 @@ import {
   LineMessagingApiReplier,
   LineMessagingApiContentLoader,
 } from "./services.js";
-import {processLineWebhook} from "./webhook.js";
+import {processLineWebhook, type WebhookDependencies} from "./webhook.js";
+import {enqueueTranslation, processTranslationJob, TRANSLATION_JOBS} from "./translation-queue.js";
 import {createTranslationProgramRouter} from "./translation-program.js";
 import {createTranslator, createVietnameseTranslator} from "./translator-factory.js";
-import {DEFAULT_PROTECTED_NAMES} from "./trade-policy.js";
+import {firestoreDictionaryStore} from "./dictionary-store.js";
 import {parseMentionAliases, type MentionAlias} from "./mentions.js";
+import {observeWebhookLifecycle} from "./webhook-diagnostics.js";
+import {PausedDatabaseOperationStore, readOnlyConversationSettings} from "./database-write-pause.js";
 
 const openaiApiKey = defineSecret("OPENAI_API_KEY");
 const solReviewEnabled = defineBoolean("SOL_REVIEW_ENABLED", {default: false});
 const conversationArchiveEnabled = defineBoolean("CONVERSATION_ARCHIVE_ENABLED", {default: false});
+const asyncTranslationEnabled = defineBoolean("ASYNC_TRANSLATION_ENABLED", {default: false});
+const databaseWritesPaused = defineBoolean("DB_WRITES_PAUSED", {default: false});
 const lineChannelSecret = defineSecret("LINE_CHANNEL_SECRET");
 const lineChannelAccessToken = defineSecret("LINE_CHANNEL_ACCESS_TOKEN");
 const lineOwnerUserId = defineSecret("LINE_OWNER_USER_ID");
@@ -51,13 +56,14 @@ const translationLocation = defineString("TRANSLATION_LOCATION", {default: "glob
 const translationLlmLocation = defineString("TRANSLATION_LLM_LOCATION", {default: "us-central1"});
 const translationLlmGlossaryZhEn = defineString("TRANSLATION_LLM_GLOSSARY_ZH_EN", {default: "trade-zh-en-v8"});
 const translationLlmGlossaryEnZh = defineString("TRANSLATION_LLM_GLOSSARY_EN_ZH", {default: "trade-en-zh-v8"});
-const protectedNames = defineString("TRADE_PROTECTED_NAMES", {default: DEFAULT_PROTECTED_NAMES.join(",")});
 
 const runtimeServiceAccount = defineString("TEST_RUNTIME_SERVICE_ACCOUNT", {default: NMT_RUNTIME_ACCOUNT});
 
 const firebaseApp = getApps()[0] ?? initializeApp();
+const dictionaryStore = firestoreDictionaryStore(getFirestore(firebaseApp));
 const translationFailureStore = new FirestoreTranslationFailureStore(getFirestore(firebaseApp));
 const conversationSettingsStore = new FirestoreConversationSettingsStore(getFirestore(firebaseApp));
+const pausedOperationStore = new PausedDatabaseOperationStore(5000, process.env.K_REVISION ?? null);
 
 function controlledClient(session?: DevEventSession, profile: NmtRequestProfile = "legacy-glossary", observer?: NmtContentObserver) {
   if (projectID.value() === PRODUCTION_PROJECT) {
@@ -70,12 +76,20 @@ function controlledClient(session?: DevEventSession, profile: NmtRequestProfile 
 }
 
 function solReviewConfiguration(session: DevEventSession) {
+  let previousStage = "";
   return {client: new SolResponsesClient(openaiApiKey.value()),
     stages: {begin: (stage: SolStage, record: SolReviewRecord) => session.beginSolStage(stage, record),
       finish: (stage: SolStage, record: SolReviewRecord) => session.finishSolStage(stage, record)},
     onRecord: (record: SolReviewRecord) => {
       session.telemetry.solReview = copySolReviewRecord(record);
       if (record.finalSource) {session.telemetry.reason = null; session.telemetry.failureStage = null;}
+      const stage = [record.nmtCheck, record.review.status, record.rewrite.status, record.verdict, record.finalSource].join(":");
+      if (stage !== previousStage) {
+        previousStage = stage;
+        logger.info("Sol processing stage observed.", {reason: "sol_stage_observed", operationId: session.operationId,
+          nmtCheck: record.nmtCheck, reviewStatus: record.review.status, rewriteStatus: record.rewrite.status,
+          verdict: record.verdict, finalSource: record.finalSource});
+      }
     }};
 }
 
@@ -93,7 +107,7 @@ const eventTranslationProgram = (session: DevEventSession, observer?: NmtContent
       projectId: projectID.value(),
       model: translationModel.value(),
       location: translationLocation.value(),
-      protectedNames: protectedNames.value(),
+      protectedNames: "", dictionary: dictionaryStore,
       nmtGlossary: {location: "us-central1",
         glossaryZhEn: "projects/" + NMT_TEST_PROJECT + "/locations/us-central1/glossaries/" + NMT_GLOSSARIES.zhEn,
         glossaryEnZh: "projects/" + NMT_TEST_PROJECT + "/locations/us-central1/glossaries/" + NMT_GLOSSARIES.enZh, client},
@@ -128,7 +142,7 @@ const eventTranslationProgram = (session: DevEventSession, observer?: NmtContent
     }),
     mentionAliases: aliases,
   };
-}, () => createVietnameseTranslator({projectId: projectID.value(), client: controlledClient(session, "legacy-glossary", observer),
+}, () => createVietnameseTranslator({projectId: projectID.value(), client: controlledClient(session, "legacy-glossary", observer), dictionary: dictionaryStore,
   ...(solReviewEnabled.value() ? {solReview: solReviewConfiguration(session)} : {}), onMetric: metric => {
   session.telemetry.adapterVersion = metric.adapterVersion;
   session.telemetry.protectionVersion = "literal-code-20260929";
@@ -137,6 +151,42 @@ const eventTranslationProgram = (session: DevEventSession, observer?: NmtContent
   session.duration("validation", Math.max(0, metric.elapsedMs - (session.telemetry.durations.identity ?? 0) - (session.telemetry.durations.ledger ?? 0) - (session.telemetry.durations.provider ?? 0)));
   logger.info("Vietnamese NMT request completed.", {operationId: session.operationId, ...metric});
 }}));
+
+function webhookDependencies(receivedAtMs: number): WebhookDependencies {
+  const paused = databaseWritesPaused.value();
+  const archive = conversationArchiveEnabled.value() ? new FirestoreConversationArchiveStore(getFirestore(firebaseApp), projectID.value()) : undefined;
+  const quality = isSupportedRuntimeProject(projectID.value()) ? new FirestoreTranslationQualityStore(getFirestore(firebaseApp), {projectId: projectID.value(), revision: process.env.K_REVISION}) : undefined;
+  if (paused) logger.warn("Firestore application writes paused for diagnostic testing.", {reason: "database_writes_paused", deduplication: "instance_memory_only"});
+  return {
+    receivedAtMs,
+    databaseWritesPaused: paused,
+    solReviewEnabled: solReviewEnabled.value(),
+    ...(paused ? {readOnlyArchive: {assertReplyAllowed: async record => {
+      pausedOperationStore.assertReplyAllowed(record);
+      await archive?.assertReplyAllowed(record);
+      pausedOperationStore.assertReplyAllowed(record);
+    }}, readQuotedOriginal: quality?.getQuotedOriginal.bind(quality)} : {archiveStore: archive}),
+    channelSecret: lineChannelSecret.value(),
+    eventOperationStore: paused ? pausedOperationStore : new FirestoreDevEventOperationStore(getFirestore(firebaseApp), projectID.value(), process.env.K_REVISION ?? null),
+    createEventTranslationProgram: eventTranslationProgram,
+    transcriber: new GoogleCloudSpeechTranscriber(projectID.value()),
+    audioContentLoader: new LineMessagingApiContentLoader(
+      lineChannelAccessToken.value(),
+    ),
+    replier: new LineMessagingApiReplier(lineChannelAccessToken.value()),
+    settingsStore: paused ? readOnlyConversationSettings(conversationSettingsStore) : conversationSettingsStore,
+    failureStore: paused ? {save: async () => {}} : translationFailureStore,
+    qualityStore: paused ? undefined : quality,
+    qualityMetadata: (mode, source) => ({engine: mode === "zh-vi" ? "general/nmt" : translationEngine.value(),
+      glossary: mode === "zh-vi" || !source || translationEngine.value() === "nmt-direct" && nmtRequestProfile.value() === "nmt-direct-v1" ? null : source === "zh-TW" ? NMT_GLOSSARIES.zhEn : NMT_GLOSSARIES.enZh,
+      revision: process.env.K_REVISION ?? null}),
+    ownerUserId: lineOwnerUserId.value(),
+    logger,
+    maxMessageLength: maxMessageLength.value(),
+    maxAudioDurationMs: maxAudioDurationMs.value(),
+    maxAudioBytes: maxAudioBytes.value(),
+  };
+}
 
 export const lineWebhook = onRequest(
   {
@@ -150,38 +200,13 @@ export const lineWebhook = onRequest(
   },
   async (request, response) => {
     const receivedAtMs = Date.now();
+    observeWebhookLifecycle(request, response, logger, receivedAtMs);
     const signatureHeader = request.header("x-line-signature");
-    const result = await processLineWebhook(
-      {
-        method: request.method,
-        rawBody: request.rawBody,
-        signature: signatureHeader,
-      },
-      {
-        receivedAtMs,
-        solReviewEnabled: solReviewEnabled.value(),
-        ...(conversationArchiveEnabled.value() ? {archiveStore: new FirestoreConversationArchiveStore(getFirestore(firebaseApp), projectID.value())} : {}),
-        channelSecret: lineChannelSecret.value(),
-        eventOperationStore: new FirestoreDevEventOperationStore(getFirestore(firebaseApp), projectID.value(), process.env.K_REVISION ?? null),
-        createEventTranslationProgram: eventTranslationProgram,
-        transcriber: new GoogleCloudSpeechTranscriber(projectID.value()),
-        audioContentLoader: new LineMessagingApiContentLoader(
-          lineChannelAccessToken.value(),
-        ),
-        replier: new LineMessagingApiReplier(lineChannelAccessToken.value()),
-        settingsStore: conversationSettingsStore,
-        failureStore: translationFailureStore,
-        qualityStore: isSupportedRuntimeProject(projectID.value()) ? new FirestoreTranslationQualityStore(getFirestore(firebaseApp), {projectId: projectID.value(), revision: process.env.K_REVISION}) : undefined,
-        qualityMetadata: (mode, source) => ({engine: mode === "zh-vi" ? "general/nmt" : translationEngine.value(),
-          glossary: mode === "zh-vi" || !source || translationEngine.value() === "nmt-direct" && nmtRequestProfile.value() === "nmt-direct-v1" ? null : source === "zh-TW" ? NMT_GLOSSARIES.zhEn : NMT_GLOSSARIES.enZh,
-          revision: process.env.K_REVISION ?? null}),
-        ownerUserId: lineOwnerUserId.value(),
-        logger,
-        maxMessageLength: maxMessageLength.value(),
-        maxAudioDurationMs: maxAudioDurationMs.value(),
-        maxAudioBytes: maxAudioBytes.value(),
-      },
-    );
+    const input = {method: request.method, rawBody: request.rawBody, signature: signatureHeader};
+    const result = asyncTranslationEnabled.value() ?
+      databaseWritesPaused.value() ? {status: 503, body: {ok: false, error: "Async translation requires database writes"}} :
+        await enqueueTranslation(input, getFirestore(firebaseApp), lineChannelSecret.value(), receivedAtMs, logger) :
+      await processLineWebhook(input, webhookDependencies(receivedAtMs));
 
     if (result.status === 405) {
       response.set("Allow", "POST");
@@ -195,7 +220,15 @@ export const conversationArchiveWorker = onDocumentCreated({document: `${ARCHIVE
   retry: true, timeoutSeconds: 540, memory: "512MiB", maxInstances: 2, concurrency: 4, serviceAccount: runtimeServiceAccount,
   secrets: [lineChannelAccessToken]}, async event => {
   if (!conversationArchiveEnabled.value()) return;
+  if (databaseWritesPaused.value()) throw new Error("database_writes_paused_archive_job_deferred_for_retry");
   await processArchiveJob(event.params.jobId, new FirestoreConversationArchiveStore(getFirestore(firebaseApp), projectID.value()),
     new LineArchiveContentSource(lineChannelAccessToken.value()), new GoogleArchiveObjectStore(projectID.value()));
 });
 
+
+export const translationWorker = onDocumentCreated({document: `${TRANSLATION_JOBS}/{jobId}`, region: "asia-east1",
+  retry: true, timeoutSeconds: 60, memory: "512MiB", minInstances: 0, maxInstances: 5, concurrency: 1,
+  serviceAccount: runtimeServiceAccount, secrets: [lineChannelSecret, lineChannelAccessToken, lineOwnerUserId, openaiApiKey]}, async event => {
+  if (databaseWritesPaused.value()) throw new Error("database_writes_paused_translation_deferred_for_retry");
+  await processTranslationJob(event.params.jobId, getFirestore(firebaseApp), webhookDependencies, logger);
+});

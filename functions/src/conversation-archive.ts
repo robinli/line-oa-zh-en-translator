@@ -11,7 +11,11 @@ export const ARCHIVE_VERSION = "conversation-archive-v1";
 export const ARCHIVE_MAX_ATTEMPTS = 8;
 export const archiveKey = (parts: unknown[]): string => createHash("sha256").update(JSON.stringify(parts)).digest("hex");
 export const archiveMessageKey = (groupId: string, messageId: string): string => archiveKey([groupId, messageId]);
-export class ArchivePersistenceError extends Error {constructor() {super("Conversation archive unavailable."); this.name = "ArchivePersistenceError";}}
+export type ArchiveFailureReason = "archive_store_error" | "archive_config_missing" | "archive_config_disabled" |
+  "archive_config_version_mismatch" | "archive_config_started_at_invalid" | "archive_recording_setting_invalid" | "archive_memory_capacity_reached";
+export class ArchivePersistenceError extends Error {
+  constructor(readonly reason: ArchiveFailureReason = "archive_store_error") {super("Conversation archive unavailable."); this.name = "ArchivePersistenceError";}
+}
 export class ArchiveRedactedError extends Error {constructor() {super("Conversation message was unsent."); this.name = "ArchiveRedactedError";}}
 export type ReplyArchiveStatus = "prepared" | "accepted" | "rejected" | "unknown";
 export interface ArchiveEvent {
@@ -29,6 +33,7 @@ export interface ReplyArchiveResult {status: "accepted" | "rejected" | "unknown"
 export interface ConversationArchiveStore {
   capture(event: unknown, ownerUserId: string): Promise<ArchiveEvent | null>;
   finish(record: ArchiveEvent, completion: QualityCompletion): Promise<void>;
+  assertReplyAllowed?(record: ArchiveEvent): Promise<void>;
   prepareReply(record: ArchiveEvent, attempt: number, messages: readonly unknown[]): Promise<string>;
   finishReply(id: string, result: ReplyArchiveResult): Promise<void>;
   getQuotedOriginal(groupId: string, messageId: string): Promise<QuoteContext>;

@@ -3,14 +3,16 @@ import type {LiteralManifest, LiteralOccurrence} from "./nmt-literal-policy.js";
 import type {TextRange} from "./message-text.js";
 
 export interface LiteralPlacement extends TextRange {id: string; paragraph: number}
-type Boundary = "opaque" | "configured" | "native";
+type Boundary = "opaque" | "configured" | "dictionary" | "phrase" | "native";
 function literalMatches(text: string, value: string, boundary: Boundary, declared: readonly TextRange[]): TextRange[] {
   const matches: TextRange[] = []; let position = 0;
   while ((position = text.indexOf(value, position)) >= 0) {
     const end = position + value.length;
     const anchored = declared.some(range => position >= range.start && end <= range.start + range.length);
     const before = [...text.slice(0, position)].at(-1) ?? "", after = [...text.slice(end)][0] ?? "";
-    const bounded = boundary === "opaque" || (boundary === "configured" ?
+    const bounded = boundary === "opaque" || (boundary === "phrase" ?
+      !/[\p{Script=Latin}\p{M}\p{N}_]/u.test(before) && !/[\p{Script=Latin}\p{M}\p{N}_]/u.test(after) : boundary === "dictionary" ?
+      !/[A-Za-z0-9_]/u.test(before) && !/[A-Za-z0-9_]/u.test(after) : boundary === "configured" ?
       !/[A-Za-z]/u.test(before) && !/[A-Za-z]/u.test(after) :
       (!/^[\p{L}\p{N}]/u.test(value) || !/[\p{L}\p{N}]/u.test(before)) &&
       (!/[\p{L}\p{N}]$/u.test(value) || !/[\p{L}\p{N}]/u.test(after)));
@@ -22,6 +24,8 @@ function literalMatches(text: string, value: string, boundary: Boundary, declare
 }
 function boundary(item: LiteralOccurrence): Boundary {
   if (item.nativeRanges.some(range => range.start === item.start && range.length === item.length)) return "native";
+  if (item.reasons.length === 1 && item.reasons[0] === "dictionary" && /^[A-Za-z]/u.test(item.value)) return "dictionary";
+  if (item.reasons.length === 1 && item.reasons[0] === "preserved-phrase") return "phrase";
   return item.reasons.every(reason => reason === "configured-name" || reason === "registered-term") ? "configured" : "opaque";
 }
 

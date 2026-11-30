@@ -82,4 +82,18 @@ export class FirestoreDevEventOperationStore implements DevEventOperationStore {
       transaction.set(ref, operationData({...record, ...patch, updatedAt: new Date().toISOString(), telemetry: completionTelemetry(record, telemetry)}));
     });
   }
+  async startDelivery(owner: OperationOwner, status: DevEventOperation["translationStatus"]): Promise<void> {
+    const ref = this.firestore.collection(this.collection).doc(owner.operationId);
+    await this.firestore.runTransaction(async transaction => {
+      const record = assertOperationOwner((await transaction.get(ref)).data(), owner);
+      if (record.deliveryStatus !== "not_attempted") throw new Error("operation_delivery_already_started");
+      // Only the admission fence is mandatory before LINE; completion telemetry follows the send.
+      transaction.update(ref, {deliveryStatus: "delivery_started", translationStatus: status, updatedAt: new Date().toISOString()});
+    });
+  }
+  async confirmSolStage(owner: OperationOwner, expected: import("./sol-review-types.js").SolReviewRecord): Promise<boolean> {
+    const record = assertOperationOwner((await this.firestore.collection(this.collection).doc(owner.operationId).get()).data(), owner);
+    return record.deliveryStatus === "not_attempted" && Boolean(record.telemetry.solReview) &&
+      JSON.stringify(copySolReviewRecord(record.telemetry.solReview!)) === JSON.stringify(copySolReviewRecord(expected));
+  }
 }

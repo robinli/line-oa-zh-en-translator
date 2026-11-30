@@ -9,7 +9,7 @@ import {fileURLToPath} from 'node:url';
 const project = fileURLToPath(new URL('../../', import.meta.url));
 const windows = process.platform === 'win32';
 const powershell = windows ? resolve(process.env.SystemRoot ?? 'C:/Windows', 'System32/WindowsPowerShell/v1.0/powershell.exe') : '';
-const checks = ['check', 'test', 'build', 'test:nmt-tools', 'test:quality-tools', 'test:deploy-tools', 'test:local-tools'];
+const checks = ['check', 'test', 'build', 'test:dictionary-tools', 'test:nmt-tools', 'test:quality-tools', 'test:deploy-tools', 'test:local-tools'];
 const quote = value => "'" + value.replace(/'/g, "''") + "'";
 const put = (root, name, contents) => {
   const path = resolve(root, name);

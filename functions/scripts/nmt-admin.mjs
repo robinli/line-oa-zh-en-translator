@@ -100,7 +100,7 @@ if(action==='deploy'||action==='deploy-check'){
  if(action==='deploy'){
   const session={nonce:randomBytes(32).toString('hex'),project,account,createdAt:Date.now()},path=resolve(root,'.local/nmt-auth/deploy-session.json');
   writeFileSync(path,JSON.stringify(session),{flag:'wx'});
-  try{command('firebase',['deploy',...devDeployOptions(configuration),'--project='+project,'--account='+account,'--non-interactive'],false,{...process.env,NMT_DEPLOY_SESSION:session.nonce});}
+  try{command('firebase',['deploy',...devDeployOptions(configuration,process.argv.find(x=>x.startsWith('--only-target='))?.slice(14)),'--project='+project,'--account='+account,'--non-interactive'],false,{...process.env,NMT_DEPLOY_SESSION:session.nonce});}
   catch(error){console.error(error.message);process.exitCode=error.exitCode??1;}
   finally{unlinkSync(path);}
  }

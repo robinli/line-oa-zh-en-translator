@@ -103,7 +103,7 @@ describe("quality capture integration", () => {
   it("initial write failure still translates and retries recording via completion", async () => {
     const test = setup(); vi.mocked(test.store.saveOriginal).mockRejectedValue(new Error("private-db-error")); await test.call([event()]);
     expect(test.completions).toHaveLength(1); expect(test.dependencies.replier.replyText).toHaveBeenCalledOnce();
-    expect(test.dependencies.logger.error).toHaveBeenCalledWith(expect.any(String), {reason: "quality_store_error", webhookEventId: "event1"});
+    expect(test.dependencies.logger.error).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({reason: "quality_store_error", webhookEventId: "event1", errorName: "Error", scopeActive: true}));
     expect(JSON.stringify(vi.mocked(test.dependencies.logger.error).mock.calls)).not.toContain("private-db-error");
   });
   it("config errors and completion errors do not change translation behavior", async () => {

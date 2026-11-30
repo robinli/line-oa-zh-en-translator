@@ -1,8 +1,8 @@
 import {requestTimeout, withinTime, assertDeadlineActive, currentDeadline} from "./translation-deadline.js";
 import type {Translator, TranslationContext} from "./services.js";
 import {TranslationQualityError} from "./trade-policy.js";
-import {NMT_LITERAL_POLICY_VERSION, createLiteralManifest} from "./nmt-literal-policy.js";
-import {createNmtTransport} from "./nmt-transport-codec.js";
+import {NMT_LITERAL_POLICY_VERSION} from "./nmt-literal-policy.js";
+import {createDictionaryTransport} from "./translation-dictionary.js";
 import {resolveNmtLocalPhrase} from "./nmt-local-phrases.js";
 import {assertNmtProfileRequest, type DirectNmtProfile} from "./nmt-request-profile.js";
 import {NMT_TEST_PROJECT, NMT_GLOSSARIES} from "./nmt-isolation.js";
@@ -42,13 +42,13 @@ export class NmtDirectTranslator implements Translator {
     try {
       if (!(source === "en" && target === "zh-TW" || source === "zh-TW" && target === "en")) throw new TranslationQualityError("unsupported_language");
       if (!text.trim() || text.length > 2000) throw new TranslationQualityError("invalid_input_length");
-      const manifest = createLiteralManifest(text, this.options.protectedNames, context);
+      const {manifest, wire} = createDictionaryTransport(text, source, target, this.options.protectedNames, context);
       for (const item of manifest.occurrences) for (const kind of item.reasons) protectedCounts[kind] = (protectedCounts[kind] ?? 0) + 1;
-      const wire = createNmtTransport(manifest);
       const local = manifest.occurrences.length ? null : resolveNmtLocalPhrase(text, source, target, context);
       if (local || !wire.hasTranslatableBody) {
-        outcome = "success"; outputCharacters = [...(local?.text ?? text)].length;
-        return {origin: "local" as const, text: local?.text ?? text, ranges: manifest.occurrences.flatMap(item => item.nativeRanges.map(range => ({...range, sourceStart: range.start})))};
+        const result = local ?? wire.localResult();
+        outcome = "success"; outputCharacters = [...result.text].length;
+        return {origin: "local" as const, text: result.text, ranges: "ranges" in result ? result.ranges : []};
       }
       const parent = "projects/" + this.options.projectId + "/locations/us-central1";
       const request = {parent, model: parent + "/models/general/nmt", contents: wire.contents, mimeType: wire.mimeType, sourceLanguageCode: source, targetLanguageCode: target,
