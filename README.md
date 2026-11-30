@@ -1,64 +1,15 @@
 # LINE 文字翻譯與語音轉文字機器人
 
-> **最新 dev（2026-09-25 已驗證部署）：** `line-auto-translate-bot-dev`／測試 OA @249opyjp，revision `linewebhook-00005-win`（ACTIVE、100% 流量）；已啟用四個指定群組的交談／譯文採集，排除 T1，保存原始發言者 userId；管理者一對一可用 `/翻譯錯誤` 搜尋或手動新增案例。1,527 項應用、45 項既有工具、4 項匯出工具、Firestore emulator 及獨立驗證通過，手機操作待人工驗收；開始時間 2026-09-25 19:51:20（台北）。詳見 [DEV 品質紀錄與回報](docs/DEV翻譯品質紀錄與錯誤案例回報.md)。
+在 LINE 群組翻譯文字訊息，支援中英與中越雙向翻譯，也可將語音訊息轉成文字。管理者可依群組選擇翻譯語言，並分別開啟文字翻譯和語音轉文字。
 
-> **2026-09-25 分支整合：** NMT dev 程式已整合至 `codex-local`，來源提交 `85a3e38`；主目錄 `functions/` 現在包含 dev 的 NMT＋術語表入口與隔離部署防護，原有 LLM 候選亦保留。此次僅整合本機 Git，沒有部署、付費翻譯或 LINE 訊息；此為當時整合紀錄；現行正式狀態見下段。詳見 [分支整合紀錄](docs/NMT分支整合紀錄.md)。
+## 將 LINE OA 加入群組
 
-> **目前正式（2026-10-05）：** 依授權將最新 DEV 功能移植並發布 linewebhook-00020-maw，ACTIVE／100%；固定 NMT、原生提及、品質採集／錯誤回報、持久去重及人名／空白行修復已生效。正式 OA、Secret、URL及八份群組設定保持，不導入 DEV 別名；完整 2,205＋85 與獨立驗證及發布後來源／健康檢查通過，語意品質與手機驗收仍 OPEN。詳見 [PRD 部署紀錄](docs/PRD最新NMT部署20261005.md)。
+![Auto Translate 使用說明](docs/Auto-Translate-使用說明.png)
 
-> **歷史部署（已被 9/25 正式回復取代）：** 2026-09-24 已部署 linewebhook-00018-huk，100% 流量；一對一私訊僅 `/我的ID`，群組功能維持。462 項 Node 22 測試及 10 項正式檢查通過，詳見 [正式切換與維運](docs/TranslationLLM正式切換與維運.md)。
-
-> **開始新工作前必讀：** [系統規則與知識總覽](docs/系統規則與知識總覽.md)。本專案規則、商務知識、實作索引、設定與部署注意事項以此為統一入口；修改前先讀第 1 節，再依任務索引閱讀，變更時同步維護。
-
-本工作區的 dev 使用單一 LINE OA／lineWebhook，依群組模式選擇翻譯程序；文字與語音各自啟停。一對一私訊僅回覆 `/我的ID`。正式 OA 位於獨立專案，已採最新共用功能；配置與資料各自隔離，見 PRD 部署紀錄。
-
-| 環境 | 中英引擎 | 中越引擎 |
-|---|---|---|
-| dev：line-auto-translate-bot-dev | NMT＋術語表＋程式品質檢查 | NMT |
-| 正式：line-auto-translate-bot | 固定原文 NMT、nmt-direct-v1 | 獨立 NMT |
-
-Translation LLM 與 Gemini 實作保留在儲存庫中，並非目前部署引擎；歷史評估見 [持續轉換進度](docs/TranslationLLM持續轉換進度.md)。
-
-dev 群組文字整則只有 OK、Yes、No 時不翻譯、回覆 👆（忽略大小寫、全半形、前後空白與常見句尾標點）；含其他內容的句子仍依原有規則處理。歷史版本 2026-09-23 的靜默略過已由本次 dev 新需求取代。
-
-## 技術組合
-
-- Firebase Functions 第 2 代（Node.js 22／TypeScript）
-- LINE Messaging API
-- Google Cloud Translation API v3 NMT（dev 中英搭配術語表，中越使用 NMT）
-- Translation LLM／Vertex AI Gemini（保留的歷史實作與候選）
-- Google Cloud Speech-to-Text API v2
-- Cloud Firestore
-- Vitest
-
-## 本機開發
-
-需求：Node.js 22、Firebase CLI，以及可用的 Firebase／Google Cloud 專案。
-
-```powershell
-npm.cmd install --prefix functions
-npm.cmd run verify
-```
-
-`verify` 會依序執行 TypeScript 型別檢查、自動化測試、建置與 NMT 工具測試；工具測試需要 [分支整合紀錄](docs/NMT分支整合紀錄.md) 所列的本機非機密資源紀錄。Firebase 部署前也會執行相同檢查。
-
-若要使用 Firebase Emulator，複製 `.firebaserc.example` 為 `.firebaserc` 並填入專案 ID，再複製 `functions/.secret.local.example` 為 `functions/.secret.local` 並填入測試憑證：
-
-```powershell
-firebase.cmd emulators:start --only functions
-```
-
-實際 Secret、`.env*` 與服務帳戶 JSON 金鑰不可提交。
-
-## 雲端設定與部署
-
-目前 dev 與正式使用不同 Google Cloud 專案、LINE OA 及憑證。dev 部署須使用隔離設定與既有 NMT 防護入口，核對專案、登入身分、runtime、術語資源與帳本，並通過 predeploy 檢查。
-
-- [分支整合紀錄](docs/NMT分支整合紀錄.md)：工作區、分支與設定位置。
-- [隔離測試環境維運](docs/NMT隔離測試環境維運.md)：dev 登入、防護與部署流程。
-- [DEV 品質紀錄與回報](docs/DEV翻譯品質紀錄與錯誤案例回報.md)：四群採集、管理者私訊與最新部署證據。
-- [dev 回應與失敗記錄](docs/LINEOAdev回應與失敗記錄.md)：既有符號回覆與失敗資料格式。
-- [PRD 部署紀錄](docs/PRD最新NMT部署20261005.md)：現行正式來源及行為；[9/21 回復紀錄](docs/正式區回復0921版本與NMT.md) 僅為歷史。
+1. 在 LINE Official Account Manager 將「接受邀請加入群組或多人聊天室」設為接受。
+2. 邀請 LINE OA 加入目標群組。
+3. 加入後可重新設為不接受，避免被加入未授權群組。
+4. 由授權者先選擇翻譯模式，例如 /中翻英；需要語音辨識時另外輸入 /啟用語音轉文字。也可輸入 `/中英翻譯` 或 `/中越翻譯`。
 
 ## 翻譯指令
 
@@ -76,12 +27,14 @@ firebase.cmd emulators:start --only functions
 | `/停用語音轉文字` | 停止下載與辨識，群組語音回覆 👆 |
 | `/翻譯設定` | 顯示狀態與操作指令 |
 | `/我的ID` | 一對一私訊取得自己的 LINE userId |
+| `/翻譯錯誤` | 指定管理者於私訊查詢／回報翻譯案例 |
+| `/開啟記錄`、`/關閉記錄` | 指定管理者切換該群組的歷程／品質採集，保留既有資料 |
 
 選擇模式會啟用文字翻譯，但不變更語音開關；任一開關也不變更另一個開關。新聊天室兩項功能預設關閉。
 
 指令前後可以有空白，但指令文字必須完全相同。
 
-群組只有 `LINE_OWNER_USER_ID` 指定的帳號能選擇模式、啟用或停用；任何群組成員都能查詢狀態及設定說明。一對一私訊僅回覆 `/我的ID`；包括管理員在內，其餘訊息不回覆、不修改設定。
+群組只有 `LINE_OWNER_USER_ID` 指定的帳號能選擇模式、啟用或停用；任何群組成員都能查詢狀態及設定說明。一般一對一私訊可用 `/我的ID`；各環境指定管理者另可用 `/翻譯錯誤` 查詢／回報案例，其他私訊依既有規則忽略。
 
 ## 訊息處理規則
 
@@ -96,56 +49,47 @@ firebase.cmd emulators:start --only functions
 - 群組使用原始 groupId，各群組設定獨立；歷史 user:{userId} 私訊設定保留但不再讀寫。
 - 聊天室設定保存在 Firestore `lineTranslationGroups`。新設定為 `textTranslationEnabled`、`audioTranscriptionEnabled`、`translationMode`、`changedBy`、`changedAt`。
 - 舊文件的兩個開關若尚未存在，分別沿用舊 `enabled` 值；明確的 true／false 優先。新操作只 merge 更新指定開關，不修改舊 enabled，避免另一項功能的預設狀態被連動。
-- 正常訊息不保存；翻譯錯誤或阻擋的原文／可取得逐字稿保存在 `lineTranslationFailures` 至手動清除，不存音訊或被拒譯文。
+- 接收任務暫存於lineTranslationJobs，完成／失敗／過期清除bytes與簽章、TTL清理任務；按群組記錄開關另存來源／品質歷程，附件由歸檔worker存私有Storage。失敗紀錄與被拒內容保存依[總覽](docs/系統規則與知識總覽.md)第4、14節，不將被拒譯文當成成功譯文。
 - 語音採同步辨識，預設限制為 59 秒與 10 MB；可透過 `MAX_AUDIO_DURATION_MS`、`MAX_AUDIO_BYTES` 調低。
 - 文字與逐字稿預設限制為 2,000 個 JavaScript 字元，可透過 `MAX_MESSAGE_LENGTH` 調整。
-- 圖片、貼圖、影片、檔案及外部來源音訊不處理。
-- 單筆設定、翻譯、語音辨識或 LINE 回覆失敗時會記錄安全日誌，Webhook 仍回傳 200 並繼續同批事件；這不保證整個 webhook 的發送去重。
+- 圖片、貼圖、影片與檔案不進入翻譯；已開啟記錄時按歷程規則保存可得資料／LINE附件，不任意抓取外部URL。
+- Webhook驗證並入隊成功才回200，DB接收失敗503；worker取得任務後記錄每筆設定／翻譯／LINE結果，同批依序、跨批可並行。持久去重保留，未知模型／投遞結果不接管或盲目補送。
 - 翻譯服務失敗或譯文未通過驗證時回覆 🚧、保存失敗記錄並繼續處理其他訊息；不發送未驗證譯文。
 
-## 將 LINE OA 加入群組
+## 技術組合
 
-![Auto Translate 使用說明](docs/Auto-Translate-使用說明.png)
+- Firebase Functions第2代／Cloud Run（三服務，Node.js22／TypeScript）
+- Eventarc／PubSub：Firestore任務建立事件觸發私有worker
+- LINE Messaging API
+- Google Cloud Translation API v3 NMT＋Sol評審／必要原文單次重譯；中英nmt-direct-v1，中越獨立保護策略
+- Google Cloud Speech-to-Text API v2
+- Cloud Firestore
+- Vitest
 
-1. 在 LINE Official Account Manager 將「接受邀請加入群組或多人聊天室」設為接受。
-2. 邀請 LINE OA 加入目標群組。
-3. 加入後可重新設為不接受，避免被加入未授權群組。
-4. 由授權者先選擇翻譯模式，例如 /中翻英；需要語音辨識時另外輸入 /啟用語音轉文字。也可輸入 `/中英翻譯` 或 `/中越翻譯`。
+## 本機開發
 
-## 測試與檢查
+需求：Node.js 22、Firebase CLI，以及可用的 Firebase／Google Cloud 專案。
 
 ```powershell
+npm.cmd install --prefix functions
 npm.cmd run verify
 ```
 
-最近完整離線驗證（2026-09-25，Node.js 22.23.2）：1,471 項應用測試、45 項工具測試、型別檢查與建置通過；另有 162 項獨立測試與 16 組邊界控制。部署後五類合成 webhook 檢查未呼叫翻譯 API 或發送真人訊息；手機端尚待驗收。
+`verify` 會執行型別檢查、測試、建置及工具檢查。
 
-Firestore emulator 保存／去重驗證另見 [dev 回應與失敗記錄](docs/LINEOAdev回應與失敗記錄.md)。
+若要使用 Firebase Emulator，複製 `.firebaserc.example` 為 `.firebaserc` 並填入專案 ID，再複製 `functions/.secret.local.example` 為 `functions/.secret.local` 並填入測試憑證：
 
-## 歷史部署與功能沿革
+```powershell
+firebase.cmd emulators:start --only functions
+```
 
-以下為當時結果，不能作為目前環境狀態；最新 dev 與正式版本見本文開頭。
+實際 Secret、`.env*` 與服務帳戶 JSON 金鑰不可提交。
 
-2026-09-23 已部署 linewebhook-00016-xuc：同一入口中英 Translation LLM、中越 NMT，ACTIVE 且 100% 流量；461 項測試、15 項正式檢查和 runtime glossary 存取驗證通過，未向真人發送測試訊息。
+## 部署與維護
 
-2026-09-22 16:59（台灣時間）已部署 linewebhook-00014-yez，翻譯失敗或未通過驗證時改為靜默略過，只記錄後台錯誤；271 項測試、型別檢查與建置通過，正式流量已全部切換。正式檢查曾遇一次模型服務暫時失敗，針對該事件重試後通過，其餘檢查正常。
+DEV 與正式環境各有獨立的 LINE 官方帳號、Google Cloud 專案與 Firestore 資料庫。Webhook 收到訊息後先入隊，再由翻譯服務處理並回覆 LINE。
 
-2026-09-22 16:50（台灣時間）已部署原生 @ 提及版 linewebhook-00013-tif，正式流量已全部切換，Wei bro／Wei brother 對應設定已確認；266 項測試及五項正式 webhook 檢查通過，未向群組發送測試通知。
-
-2026-09-22 16:22（台灣時間）已部署商務翻譯優化，正式版本為 `linewebhook-00012-zeh`，狀態 ACTIVE 且承接全部流量；204 項自動化測試、型別檢查與建置通過，正式環境的有效／無效簽章、中文 @ 名稱方向判斷、模型呼叫與相同譯文不回覆均驗證通過；未向群組成員發送測試訊息。
-
-2026-09-22 已部署群組文字相同譯文不回覆功能，正式服務版本為 `linewebhook-00011-new`，狀態 ACTIVE 且全部流量已切至新版本；134 項自動化測試、型別檢查與建置通過，正式 webhook 簽章空事件回傳 200、failed=0，未向群組發送測試訊息。
-
-2026-09-14 已部署獨立文字／語音開關與四種翻譯模式，正式服務版本為 `linewebhook-00010-vuz`。IN_TW 已設為中翻英，文字翻譯與語音轉文字均啟用；其餘群組設定未變。121 項自動化測試、型別檢查與建置通過，正式服務的簽章空事件與英文忽略測試均無失敗。未向群組發送測試訊息；真人語音辨識品質尚未人工驗收。
-
-## 商務翻譯優化
-
-新增多方貿易翻譯規則、數字與人名保護、術語驗證、品質失敗時靜默略過，以及 @ 中文名稱不影響正文語言的修正。詳細設定、限制、合成評估與部署前置條件見 [商務翻譯優化](docs/商務翻譯優化.md)。商務翻譯已於 2026-09-22 部署；原生 @ 提及亦已部署，詳見下方。
-
-## 原生 @ 提及（歷史部署）
-
-Wei bro 與 Wei brother 已對應到同一位已指定的 LINE 使用者；翻譯回覆也能保留原訊息的原生 @ 提及，送出前確認對方在目前群組，無法確認時保留純文字。仍遵守原翻譯方向與「相同譯文不回覆」規則。詳見 [LINE 原生提及](docs/LINE原生提及.md)。
-
-Node 22 下 266 項測試與四組 LINE 官方訊息格式驗證通過，未向群組發送測試通知。原生提及初版 linewebhook-00013-tif 已完成正式設定、簽章、方向判斷、模型呼叫與位置還原驗證，目前正式版為 linewebhook-00014-yez；實際通知顯示仍待使用端驗收。
-
-2026-09-24 指令調整：`/啟用翻譯`、`/停用翻譯`、`/翻譯狀態` 已移除，輸入時直接忽略，不改設定、不回覆、不翻譯；請在群組用 `/翻譯設定` 查詢目前狀態與操作指令（含僅限私訊的 `/我的ID`）。本次部署狀態見系統規則與知識總覽。
+- 兩環境的字典快取有效期為一小時。新增、修改或停用詞條的方式見 [集中字典與維護](docs/Firestore集中字典與維護20261129.md)。
+- 服務版本、上線狀態與驗收結果見 [DEV 發行紀錄](docs/DEV非同步翻譯部署20261117.md) 與 [PRD 發行紀錄](docs/PRD非同步翻譯部署20261117.md)。
+- 開工前先讀第 1 節，再依任務查閱相關章節。[系統規則與知識總覽](docs/系統規則與知識總覽.md)
+- 歷史變更見 [專案日誌](docs/專案日誌.md)。較早的發行另見 [分支整合](docs/NMT分支整合紀錄.md)、[DEV 品質紀錄](docs/DEV翻譯品質紀錄與錯誤案例回報.md)、[PRD 歷史部署](docs/PRD最新NMT部署20261005.md) 與 [Translation LLM 維運](docs/TranslationLLM正式切換與維運.md)。
