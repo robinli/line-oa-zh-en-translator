@@ -24,6 +24,21 @@ function attributes(text: string, allowed: readonly string[]): Record<string, st
 const separators = /[\r\n\u2028\u2029]/u;
 const overlaps = (a: {start: number; length: number}, b: {start: number; length: number}) => a.start < b.start + b.length && b.start < a.start + a.length;
 
+type LiteralEdit = TextRange & {value: string};
+function renderLiteralEdits(text: string, ranges: RestoredTextRange[], edits: LiteralEdit[]) {
+  for (const edit of edits.sort((a, b) => b.start - a.start)) {
+    // Providers may omit spaces around a protected Chinese name in English output.
+    // Join the rendered name to words using English boundaries, leaving literal contents intact.
+    if (/^[A-Za-z]/u.test(edit.value) && /[A-Za-z0-9]/u.test(text[edit.start - 1] ?? "")) edit.value = " " + edit.value;
+    if (/[A-Za-z]$/u.test(edit.value) && /[A-Za-z0-9]/u.test(text[edit.start + edit.length] ?? "")) edit.value += " ";
+    text = text.slice(0, edit.start) + edit.value + text.slice(edit.start + edit.length);
+  }
+  const adjusted = ranges.map(range => ({...range, start: range.start + edits.filter(edit => edit.start + edit.length <= range.start)
+    .reduce((sum, edit) => sum + edit.value.length - edit.length, 0)}));
+  if (!text.trim() || text.length > 4500) throw new TranslationQualityError("output_too_long");
+  return {text, ranges: adjusted.sort((a, b) => a.start - b.start)};
+}
+
 // Content evidence can recover ordinary literals, but never infer a LINE identity.
 function recoverPlacements(manifest: LiteralManifest, paragraph: number, body: string, anchored: LiteralPlacement[]): LiteralPlacement[] {
   const result = [...anchored];
@@ -81,7 +96,11 @@ function alignPlainParagraphs(manifest: LiteralManifest, translated: readonly st
   let cursor = 0;
   return manifest.paragraphs.map(paragraph => blank(paragraph.text) ? paragraph.text : content[cursor++]!);
 }
-export function createNmtTransport(manifest: LiteralManifest) {
+export function createNmtTransport(manifest: LiteralManifest, replacements: ReadonlyMap<string, string> = new Map()) {
+  for (const [id] of replacements) {
+    const occurrence = manifest.occurrences.find(item => item.id === id);
+    if (!occurrence || occurrence.nativeRanges.length || occurrence.reasons.length !== 1 || occurrence.reasons[0] !== "dictionary") throw new TranslationQualityError("exact_occurrence_changed");
+  }
   const mimeType = manifest.occurrences.length ? "text/html" as const : "text/plain" as const;
   const localBlank = manifest.paragraphs.map((paragraph, index) => /^[\t\p{Zs}]*$/u.test(paragraph.text) &&
     !manifest.occurrences.some(item => item.paragraph === index));
@@ -97,6 +116,14 @@ export function createNmtTransport(manifest: LiteralManifest) {
   }).join("\n");
   return {
     mimeType, contents: [mimeType === "text/plain" ? manifest.original : html],
+    localResult() {
+      const ranges = manifest.occurrences.flatMap(item => item.nativeRanges.map(range => ({...range, sourceStart: range.start})));
+      const edits = manifest.occurrences.flatMap(item => {
+        const value = replacements.get(item.id);
+        return value === undefined ? [] : [{start: item.start, length: item.length, value}];
+      });
+      return renderLiteralEdits(manifest.original, ranges, edits);
+    },
     hasTranslatableBody: manifest.paragraphs.some((paragraph, index) => {
       let body = paragraph.text;
       for (const item of manifest.occurrences.filter(value => value.paragraph === index).reverse()) {
@@ -137,7 +164,7 @@ export function createNmtTransport(manifest: LiteralManifest) {
           if (data.id !== undefined) {
             const occurrence = manifest.occurrences.find(item => item.id === data.id);
             if (!occurrence || occurrence.paragraph !== index || seen.has(occurrence.id)) throw new TranslationQualityError("exact_occurrence_changed");
-            if (!occurrence.nativeRanges.length && matchesPreservedTermWhitespace(occurrence.value, decoded)) decoded = occurrence.value;
+            if (!occurrence.nativeRanges.length && occurrence.reasons.length === 1 && occurrence.reasons[0] === "preserved-phrase" && matchesPreservedTermWhitespace(occurrence.value, decoded, manifest.preservedTerms)) decoded = occurrence.value;
             // Provider whitespace at a span edge is presentation, not a changed literal.
             const start = decoded.indexOf(occurrence.value);
             if (start < 0 || /[^\t\p{Zs}]/u.test(decoded.slice(0, start) + decoded.slice(start + occurrence.length))) throw new TranslationQualityError("exact_occurrence_changed");
@@ -203,9 +230,19 @@ export function createNmtTransport(manifest: LiteralManifest) {
         text += part + manifest.paragraphs[index]!.separator;
       }
       assertLiteralIntegrity(manifest, paragraphs, placements);
-      if (!hasSamePreservedTermCounts(manifest.original, text)) throw new TranslationQualityError("exact_occurrence_changed");
-      if (!text.trim() || text.length > 4500) throw new TranslationQualityError("output_too_long");
-      return {text, ranges: ranges.sort((a, b) => a.start - b.start)};
+      if (!hasSamePreservedTermCounts(manifest.original, text, manifest.preservedTerms)) throw new TranslationQualityError("exact_occurrence_changed");
+      // Render dictionary values only after all original literals have passed integrity checks.
+      let paragraphStart = 0;
+      const edits: LiteralEdit[] = [];
+      for (const [index, paragraph] of paragraphs.entries()) {
+        for (const place of placements.filter(item => item.paragraph === index)) {
+          const value = replacements.get(place.id);
+          if (value === undefined) continue;
+          edits.push({start: paragraphStart + place.start, length: place.length, value});
+        }
+        paragraphStart += paragraph.length + manifest.paragraphs[index]!.separator.length;
+      }
+      return renderLiteralEdits(text, ranges, edits);
     },
   };
 }

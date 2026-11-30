@@ -1,3 +1,4 @@
+import {TranslationDeadlineError} from "./translation-deadline.js";
 export type SolStage = "review" | "rewrite";
 export type SolStageStatus = "not_started" | "started" | "succeeded" | "unknown" | "service_error" | "rejected";
 export type SolVerdict = "OK" | "NOT_GOOD" | "UNCERTAIN";
@@ -34,7 +35,18 @@ export interface SolStageControl {
   finish(stage: SolStage, record: SolReviewRecord): Promise<void>;
 }
 export class SolServiceError extends Error {
-  constructor(public readonly stage: SolStage, public readonly code: "sol_unavailable" | "sol_invalid_response" | "sol_stage_store_error") {
+  constructor(public readonly stage: SolStage, public readonly code: "sol_unavailable" | "sol_invalid_response" | "sol_stage_store_error",
+    public readonly storage?: {operation: "begin" | "finish"; kind: ReturnType<typeof solStorageErrorKind>; elapsedMs: number}) {
     super(code); this.name = "SolServiceError";
   }
+}
+export function solStorageErrorKind(error: unknown): "timeout" | "unavailable" | "aborted" | "permission_denied" | "invalid_owner" | "unknown" {
+  if (error instanceof TranslationDeadlineError) return "timeout";
+  const code = error && typeof error === "object" && "code" in error ? error.code : undefined;
+  if (code === 4) return "timeout";
+  if (code === 14) return "unavailable";
+  if (code === 10) return "aborted";
+  if (code === 7) return "permission_denied";
+  if (error instanceof Error && error.message === "operation_owner_invalid") return "invalid_owner";
+  return "unknown";
 }

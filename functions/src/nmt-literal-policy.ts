@@ -4,6 +4,8 @@ import {findPreservedTermRanges} from "./preserved-terms.js";
 import type {TextRange} from "./message-text.js";
 import type {TranslationContext} from "./services.js";
 import {DEFAULT_PROTECTED_NAMES, TranslationQualityError} from "./trade-policy.js";
+import {DEFAULT_DICTIONARY} from "./dictionary-defaults.js";
+import {dictionaryEntries, dictionaryPhrases} from "./dictionary-schema.js";
 
 export const NMT_LITERAL_POLICY_VERSION = "nmt-literal-explicit-v1";
 export interface LiteralOccurrence extends TextRange {
@@ -11,7 +13,7 @@ export interface LiteralOccurrence extends TextRange {
   nativeRanges: TextRange[];
 }
 export interface LiteralParagraph {start: number; text: string; separator: string}
-export interface LiteralManifest {original: string; paragraphs: LiteralParagraph[]; occurrences: LiteralOccurrence[]; directives: ExactDirective[]}
+export interface LiteralManifest {original: string; paragraphs: LiteralParagraph[]; occurrences: LiteralOccurrence[]; directives: ExactDirective[]; preservedTerms?: readonly string[]}
 type Candidate = TextRange & {reason: string};
 
 export function literalParagraphs(text: string): LiteralParagraph[] {
@@ -52,13 +54,18 @@ export function createLiteralManifest(text: string, names: readonly string[] = D
   };
   collect(/https?:\/\/[^\s<>，。；！？、：]+|[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}/gu, "contact");
   collect(/&amp;(?:amp;)*(?:(?:[A-Za-z][A-Za-z0-9]*|#\d+|#x[0-9a-f]+);)?|&(?:[A-Za-z][A-Za-z0-9]*|#\d+|#x[0-9a-f]+);|<\/?[A-Za-z][^<>\r\n]*>/giu, "source-markup");
-  collect(/(?<![A-Za-z])(?:CNF|C&F|CFR|CIF|FOB|EXW|FCA|FAS|CPT|CIP|DAP|DPU|DDP|DDU|FIBC)(?![A-Za-z])/giu, "registered-term");
-  for (const name of names.map(value => value.trim()).filter(Boolean)) {
+  const snapshot = context?.dictionarySnapshot ?? DEFAULT_DICTIONARY;
+  const preservedTerms = dictionaryPhrases(snapshot);
+  const configured = context?.dictionarySnapshot ? dictionaryEntries(snapshot, "name").map(entry => entry.text) : names;
+  for (const term of dictionaryEntries(snapshot, "trade")) {
+    collect(new RegExp("(?<![A-Za-z])" + term.text.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&") + "(?![A-Za-z])", "giu"), "registered-term");
+  }
+  for (const name of configured.map(value => value.trim()).filter(Boolean)) {
     const escaped = name.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
     collect(new RegExp("(?<![A-Za-z])" + escaped + "(?![A-Za-z])", "giu"), "configured-name");
   }
   candidates.push(...findLiteralCodeRanges(text).map(range => ({...range, reason: "literal-code"})));
-  candidates.push(...findPreservedTermRanges(text).map(range => ({...range, reason: "registered-term"})));
+  candidates.push(...findPreservedTermRanges(text, preservedTerms).map(range => ({...range, reason: "preserved-phrase"})));
   // A tight pricing suffix is explicitly exact under the 9/29 policy.
   collect(/(?<![A-Za-z])(?:US\$|NT\$|HK\$|S\$|USD|TWD|NTD|HKD|SGD|EUR|GBP|JPY|CNY|RMB|VND|AUD|CAD|CHF|INR)[ \t]*[+\-−]?[0-9０-９]+(?:[,.，．][0-9０-９]+)*[／/][A-Za-z0-9Ａ-Ｚａ-ｚ０-９\-－_$%*+=.~^!]+/giu, "tight-price");
   const directives = resolveExactDirectives(text, paragraphs, explicit);
@@ -81,5 +88,5 @@ export function createLiteralManifest(text: string, names: readonly string[] = D
     return {...range, id: "l" + i, value: text.slice(range.start, range.start + range.length), paragraph,
       nativeRanges: native.filter(item => item.start >= range.start && item.start + item.length <= range.start + range.length)};
   });
-  return {original: text, paragraphs, occurrences, directives};
+  return {original: text, paragraphs, occurrences, directives, preservedTerms};
 }

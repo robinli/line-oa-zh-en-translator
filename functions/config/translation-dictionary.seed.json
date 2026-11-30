@@ -1,0 +1,262 @@
+{
+  "schemaVersion": 1,
+  "entries": [
+    {
+      "id": "mapping-fuconn",
+      "kind": "mapping",
+      "enabled": true,
+      "modes": [
+        "zh-en"
+      ],
+      "en": "Fuconn",
+      "zh": "阜康"
+    },
+    {
+      "id": "name-alex",
+      "kind": "name",
+      "enabled": true,
+      "modes": [
+        "zh-en"
+      ],
+      "text": "Alex"
+    },
+    {
+      "id": "name-mira",
+      "kind": "name",
+      "enabled": true,
+      "modes": [
+        "zh-en"
+      ],
+      "text": "Mira"
+    },
+    {
+      "id": "name-wei",
+      "kind": "name",
+      "enabled": true,
+      "modes": [
+        "zh-en"
+      ],
+      "text": "Wei"
+    },
+    {
+      "id": "name-kumar",
+      "kind": "name",
+      "enabled": true,
+      "modes": [
+        "zh-en"
+      ],
+      "text": "Kumar"
+    },
+    {
+      "id": "name-kumaran",
+      "kind": "name",
+      "enabled": true,
+      "modes": [
+        "zh-en"
+      ],
+      "text": "Kumaran"
+    },
+    {
+      "id": "name-shan",
+      "kind": "name",
+      "enabled": true,
+      "modes": [
+        "zh-en"
+      ],
+      "text": "Shan"
+    },
+    {
+      "id": "name-niranjan",
+      "kind": "name",
+      "enabled": true,
+      "modes": [
+        "zh-en"
+      ],
+      "text": "Niranjan"
+    },
+    {
+      "id": "name-eric",
+      "kind": "name",
+      "enabled": true,
+      "modes": [
+        "zh-en"
+      ],
+      "text": "Eric"
+    },
+    {
+      "id": "name-kash",
+      "kind": "name",
+      "enabled": true,
+      "modes": [
+        "zh-en"
+      ],
+      "text": "Kash"
+    },
+    {
+      "id": "name-x-mold",
+      "kind": "name",
+      "enabled": true,
+      "modes": [
+        "zh-en"
+      ],
+      "text": "X Mold"
+    },
+    {
+      "id": "trade-cnf",
+      "kind": "trade",
+      "enabled": true,
+      "modes": [
+        "zh-en"
+      ],
+      "text": "CNF"
+    },
+    {
+      "id": "trade-c-and-f",
+      "kind": "trade",
+      "enabled": true,
+      "modes": [
+        "zh-en"
+      ],
+      "text": "C&F"
+    },
+    {
+      "id": "trade-cfr",
+      "kind": "trade",
+      "enabled": true,
+      "modes": [
+        "zh-en"
+      ],
+      "text": "CFR"
+    },
+    {
+      "id": "trade-cif",
+      "kind": "trade",
+      "enabled": true,
+      "modes": [
+        "zh-en"
+      ],
+      "text": "CIF"
+    },
+    {
+      "id": "trade-fob",
+      "kind": "trade",
+      "enabled": true,
+      "modes": [
+        "zh-en"
+      ],
+      "text": "FOB"
+    },
+    {
+      "id": "trade-exw",
+      "kind": "trade",
+      "enabled": true,
+      "modes": [
+        "zh-en"
+      ],
+      "text": "EXW"
+    },
+    {
+      "id": "trade-fca",
+      "kind": "trade",
+      "enabled": true,
+      "modes": [
+        "zh-en"
+      ],
+      "text": "FCA"
+    },
+    {
+      "id": "trade-fas",
+      "kind": "trade",
+      "enabled": true,
+      "modes": [
+        "zh-en"
+      ],
+      "text": "FAS"
+    },
+    {
+      "id": "trade-cpt",
+      "kind": "trade",
+      "enabled": true,
+      "modes": [
+        "zh-en"
+      ],
+      "text": "CPT"
+    },
+    {
+      "id": "trade-cip",
+      "kind": "trade",
+      "enabled": true,
+      "modes": [
+        "zh-en"
+      ],
+      "text": "CIP"
+    },
+    {
+      "id": "trade-dap",
+      "kind": "trade",
+      "enabled": true,
+      "modes": [
+        "zh-en"
+      ],
+      "text": "DAP"
+    },
+    {
+      "id": "trade-dpu",
+      "kind": "trade",
+      "enabled": true,
+      "modes": [
+        "zh-en"
+      ],
+      "text": "DPU"
+    },
+    {
+      "id": "trade-ddp",
+      "kind": "trade",
+      "enabled": true,
+      "modes": [
+        "zh-en"
+      ],
+      "text": "DDP"
+    },
+    {
+      "id": "trade-ddu",
+      "kind": "trade",
+      "enabled": true,
+      "modes": [
+        "zh-en"
+      ],
+      "text": "DDU"
+    },
+    {
+      "id": "trade-fibc",
+      "kind": "trade",
+      "enabled": true,
+      "modes": [
+        "zh-en"
+      ],
+      "text": "FIBC"
+    },
+    {
+      "id": "phrase-mit-color",
+      "kind": "phrase",
+      "enabled": true,
+      "modes": [
+        "zh-en",
+        "zh-vi"
+      ],
+      "text": "mít color"
+    },
+    {
+      "id": "local-fine",
+      "kind": "local",
+      "enabled": true,
+      "modes": [
+        "zh-en"
+      ],
+      "source": "Fine",
+      "target": "好的。",
+      "sourceLanguage": "en",
+      "targetLanguage": "zh-TW"
+    }
+  ]
+}

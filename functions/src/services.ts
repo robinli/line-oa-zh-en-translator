@@ -14,6 +14,8 @@ export interface LineReplyObserver {
 }
 
 export interface TranslationContext {
+  // Trusted, immutable per-message configuration. Never sourced from LINE metadata.
+  dictionarySnapshot?: import("./dictionary-schema.js").DictionarySnapshot;
   quoteContext?: import("./sol-review-types.js").QuoteContext;
   deadlineAtMs?: number;
   protectedRanges?: ReadonlyArray<{start: number; length: number}>;

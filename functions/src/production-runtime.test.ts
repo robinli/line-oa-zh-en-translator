@@ -16,6 +16,7 @@ class MemoryDb {
     const task = this.tail.then(async () => {const writes: Array<() => void> = [];
       const tx = {get: async (ref: any) => this.snapshot(ref.path), getAll: async (...refs: any[]) => refs.map(r => this.snapshot(r.path)),
         set: (ref: any, data: any, options?: any) => writes.push(() => this.rows.set(ref.path, structuredClone(options?.merge ? {...this.rows.get(ref.path), ...data} : data))),
+        update: (ref: any, data: any) => {if (!this.rows.has(ref.path)) throw Error("missing"); writes.push(() => this.rows.set(ref.path, structuredClone({...this.rows.get(ref.path), ...data})));},
         create: (ref: any, data: any) => {if (this.rows.has(ref.path)) throw Error("exists"); writes.push(() => this.rows.set(ref.path, structuredClone(data)));}};
       const result = await run(tx); if (this.fail) throw Error("commit_failed"); writes.forEach(w => w()); return result;});
     this.tail = task.catch(() => {}); return task;
@@ -57,14 +58,17 @@ it("uses PRD parent and consumer, saves raw capture and prevents repeat provider
  vi.stubGlobal("fetch", send); const client = new ProductionNmtClient(f.session, "nmt-direct-v1", {onInput: input, onOutput: output}, auth());
  const translator = new NmtDirectTranslator({projectId: project, profile: "nmt-direct-v1"}, client);
  expect(await translator.translate("Please confirm loading.", "en", "zh-TW")).toBe("請確認裝貨。");
- expect(f.record().providerStatus).toBe("provider_succeeded"); expect(input).toHaveBeenCalledWith(["Please confirm loading."]); expect(output).toHaveBeenCalled();
+ expect(f.session.providerStatus).toBe("provider_succeeded"); expect(f.record().providerStatus).toBe("provider_started");
+ await f.session.complete(); expect(f.record().providerStatus).toBe("provider_succeeded");
+ expect(input).toHaveBeenCalledWith(["Please confirm loading."]); expect(output).toHaveBeenCalled();
  await expect(client.translateText(request(), options)).rejects.toThrow(); expect(send).toHaveBeenCalledTimes(1);
 });
 it("keeps provider uncertainty after timeout and does not refund or retry", async () => {
  const f = await fixture(), send = vi.fn(async () => {throw Object.assign(Error("PRIVATE BODY"), {name: "TimeoutError"});}); vi.stubGlobal("fetch", send);
  const client = new ProductionNmtClient(f.session, "nmt-direct-v1", undefined, auth());
  await expect(client.translateText(request(), options)).rejects.toThrow("provider");
- expect(f.record().providerStatus).toBe("provider_unknown"); expect(f.record().telemetry.reservedCharacters).toBe(23);
+ expect(f.session.providerStatus).toBe("provider_unknown"); expect(f.record().providerStatus).toBe("provider_started");
+ await f.session.complete(); expect(f.record().providerStatus).toBe("provider_unknown"); expect(f.record().telemetry.reservedCharacters).toBe(23);
  await expect(client.translateText(request(), options)).rejects.toThrow(); expect(send).toHaveBeenCalledTimes(1); expect(JSON.stringify(f.record())).not.toContain("PRIVATE BODY");
 });
 it("never starts provider if the durable reservation commit fails", async () => {

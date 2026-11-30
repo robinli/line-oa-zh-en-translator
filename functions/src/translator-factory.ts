@@ -10,8 +10,10 @@ import {GoogleCloudTranslator, type Translator} from "./services.js";
 import {VietnameseNmtTranslator, VietnameseNmtOutputRejected} from "./vietnamese-nmt-translator.js";
 import {createVietnameseLiteralManifest} from "./vietnamese-literal-policy.js";
 import {createNmtTransport} from "./nmt-transport-codec.js";
+import {withDictionary, type DictionaryProvider} from "./dictionary-store.js";
 
 export interface TranslationConfiguration {
+  dictionary?: DictionaryProvider;
   solReview?: {client: SolClient; stages: SolStageControl; onRecord?: (record: SolReviewRecord) => void};
   engine: string;
   projectId: string;
@@ -28,6 +30,7 @@ export interface TranslationConfiguration {
 }
 
 export interface VietnameseTranslationConfiguration {
+  dictionary?: DictionaryProvider;
   projectId: string;
   client: NmtTransport;
   onMetric?: ConstructorParameters<typeof VietnameseNmtTranslator>[2];
@@ -35,20 +38,22 @@ export interface VietnameseTranslationConfiguration {
 }
 export function createVietnameseTranslator(config: VietnameseTranslationConfiguration): Translator {
   const nmt = new VietnameseNmtTranslator(config.projectId, config.client, config.onMetric);
-  if (!config.solReview) return nmt;
-  return new SolReviewedTranslator(nmt, config.solReview.client, config.solReview.stages, [], config.solReview.onRecord, {
+  const translator = !config.solReview ? nmt : new SolReviewedTranslator(nmt, config.solReview.client, config.solReview.stages, [], config.solReview.onRecord, {
     createTransport: (text, context) => createNmtTransport(createVietnameseLiteralManifest(text, context)),
     rejectionReason: error => error instanceof VietnameseNmtOutputRejected ? error.reason : undefined,
   });
+  return config.dictionary ? withDictionary(translator, config.dictionary) : translator;
 }
 
 export function createTranslator(config: TranslationConfiguration): Translator {
+  if (config.dictionary && config.engine !== "nmt-direct") throw new Error("Firestore dictionary requires the fixed NMT engine.");
   if (config.engine === "nmt-direct") {
     if (!config.nmtDirect) throw new Error("Missing NMT direct configuration.");
     const nmt = new NmtDirectTranslator({projectId: config.projectId, profile: config.nmtDirect.profile,
       protectedNames: config.protectedNames.split(",").map(name => name.trim()).filter(Boolean), onMetric: config.onNmtDirectMetric}, config.nmtDirect.client);
-    return config.solReview ? new SolReviewedTranslator(nmt, config.solReview.client, config.solReview.stages,
+    const translator = config.solReview ? new SolReviewedTranslator(nmt, config.solReview.client, config.solReview.stages,
       config.protectedNames.split(",").map(name => name.trim()).filter(Boolean), config.solReview.onRecord) : nmt;
+    return config.dictionary ? withDictionary(translator, config.dictionary) : translator;
   }
   if (config.engine === "nmt-glossary") {
     if (!config.nmtGlossary) throw new Error("Missing NMT glossary configuration.");

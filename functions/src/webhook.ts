@@ -1,6 +1,8 @@
 import {requestTimeout, remainingTimeout, withinTime, DeadlineScope, assertDeadlineActive} from "./translation-deadline.js";
 import {ArchivePersistenceError, ArchiveRedactedError, type ConversationArchiveStore, type ArchiveEvent} from "./conversation-archive.js";
-import {archiveEventDependencies} from "./conversation-archive-runtime.js";
+import {archiveEventDependencies, archiveFailureDiagnostic, replyToArchiveFailure} from "./conversation-archive-runtime.js";
+import {safeEventFailureDiagnostic} from "./webhook-diagnostics.js";
+import {pausedDatabaseReplyGuard} from "./database-write-pause.js";
 import {SolServiceError, type QuoteContext} from "./sol-review-types.js";
 import {copyNmtOutputContents, type NmtContentObserver} from "./nmt-content-capture.js";
 import {TranslationQualityError} from "./trade-policy.js";
@@ -95,6 +97,9 @@ export interface WebhookLogger {
 }
 
 export interface WebhookDependencies {
+  databaseWritesPaused?: boolean;
+  readOnlyArchive?: Pick<ConversationArchiveStore, "assertReplyAllowed">;
+  readQuotedOriginal?: (groupId: string, messageId: string) => Promise<QuoteContext>;
   archiveStore?: ConversationArchiveStore;
   beginTranslationRecord?: () => Promise<void>;
   solReviewEnabled?: boolean;
@@ -182,8 +187,13 @@ export async function processLineWebhook(
   let archiveFailures = 0;
   for (const event of webhookBody.events) {
     const counts = {processed: 0, ignored: 0, failed: 0};
-    const archiveErrorIgnored = (error: unknown): boolean => {
-      if (error instanceof ArchivePersistenceError) archiveFailures++;
+    let session: DevEventSession | undefined;
+    const archiveErrorIgnored = async (error: unknown): Promise<boolean> => {
+      if (error instanceof ArchivePersistenceError) {
+        archiveFailures++;
+        dependencies.logger.error("Conversation persistence failed.", {reason: "archive_store_error", ...archiveFailureDiagnostic(error)});
+        await replyToArchiveFailure(event, dependencies, session);
+      }
       if (error instanceof ArchiveRedactedError) {counts.ignored++; return true;}
       return false;
     };
@@ -191,11 +201,15 @@ export async function processLineWebhook(
     let archiveRecord: ArchiveEvent | null = null;
     if (dependencies.archiveStore) {
       try {archiveRecord = await withinTime(() => dependencies.archiveStore!.capture(event, dependencies.ownerUserId), remainingTimeout(deadlineAtMs, 2000));}
-      catch {archiveFailures++; counts.failed++; dependencies.logger.error("Conversation admission failed.", {reason: "archive_store_error"}); return;}
+      catch (error) {
+        archiveFailures++; counts.failed++;
+        dependencies.logger.error("Conversation admission failed.", {reason: "archive_store_error", ...archiveFailureDiagnostic(error)});
+        await replyToArchiveFailure(event, dependencies);
+        return;
+      }
       if (archiveRecord) dependencies.logger.info("Conversation event received.", {reason: "archive_received", archiveEventId: archiveRecord.id, eventType: archiveRecord.eventType});
       if (archiveRecord?.redacted && archiveRecord.eventType !== "unsend") {counts.ignored++; return;}
     }
-    let session: DevEventSession | undefined;
     const eventStarted = Date.now();
     if (dependencies.eventOperationStore) {
       try {
@@ -251,10 +265,9 @@ export async function processLineWebhook(
           const translationStatus = trace.outcome === "translated" ? "validated" : trace.outcome === "failed" ?
             eventSession.providerStatus === "provider_succeeded" && eventSession.telemetry.failureStage === "validation" ? "quality_rejected" : "service_error" : "skipped";
           if (trace.reason && !eventSession.telemetry.reason) eventSession.telemetry.reason = trace.reason;
-          await eventSession.translation(translationStatus);
           await eventSession.deliver(() => observer ? captured.replier.replyText(token, text, context, dependencies.solReviewEnabled ? deadlineAtMs : undefined, observer) : dependencies.solReviewEnabled ?
             captured.replier.replyText(token, text, context, deadlineAtMs) :
-            context ? captured.replier.replyText(token, text, context) : captured.replier.replyText(token, text));
+            context ? captured.replier.replyText(token, text, context) : captured.replier.replyText(token, text), translationStatus);
         }},
       };
     }
@@ -263,6 +276,15 @@ export async function processLineWebhook(
     if (original && !dependencies.archiveStore) await qualityOperation(() => eventDependencies.qualityStore!.saveOriginal(structuredClone(original)), eventDependencies, original.webhookEventId ?? undefined);
     if (archiveRecord) eventDependencies = archiveEventDependencies(eventDependencies, archiveRecord);
     try {
+    if (dependencies.databaseWritesPaused) {
+      try {eventDependencies = await pausedDatabaseReplyGuard(event, eventDependencies);}
+      catch (error) {
+        if (await archiveErrorIgnored(error)) return;
+        counts.failed++;
+        const eventId = (event as {webhookEventId?: unknown} | null)?.webhookEventId;
+        logEventFailure("Read-only reply guard unavailable.", typeof eventId === "string" ? eventId : undefined, error, eventDependencies); return;
+      }
+    }
     if (
       isUserTextMessageEvent(event) &&
       event.message.text.trim() === MY_LINE_USER_ID_COMMAND
@@ -274,7 +296,7 @@ export async function processLineWebhook(
         );
         counts.processed += 1;
       } catch (error: unknown) {
-        if (archiveErrorIgnored(error)) return;
+        if (await archiveErrorIgnored(error)) return;
         counts.failed += 1;
         logEventFailure(
           "Failed to reply with a LINE user ID.",
@@ -295,7 +317,7 @@ export async function processLineWebhook(
       if (!qualityConfig && event.message.text.trim() === REPORT_COMMAND) reply = "翻譯錯誤回報目前無法使用，請稍後再試。";
       if (reply) {
         try {await eventDependencies.replier.replyText(event.replyToken, reply); counts.processed++;}
-        catch (error) {if (archiveErrorIgnored(error)) return; counts.failed++; logEventFailure("Failed to reply to translation report.", event.webhookEventId, error, eventDependencies);}
+        catch (error) {if (await archiveErrorIgnored(error)) return; counts.failed++; logEventFailure("Failed to reply to translation report.", event.webhookEventId, error, eventDependencies);}
         return;
       }
     }
@@ -310,7 +332,7 @@ export async function processLineWebhook(
         );
         counts.processed += 1;
       } catch (error: unknown) {
-        if (archiveErrorIgnored(error)) return;
+        if (await archiveErrorIgnored(error)) return;
         counts.failed += 1;
         logEventFailure(
           "Failed to initialize joined LINE group.",
@@ -336,7 +358,7 @@ export async function processLineWebhook(
         else if (outcome === "failed") counts.failed += 1;
         else counts.ignored += 1;
       } catch (error: unknown) {
-        if (archiveErrorIgnored(error)) return;
+        if (await archiveErrorIgnored(error)) return;
         counts.failed += 1;
         logEventFailure(
           "Failed to process a LINE chat audio message.",
@@ -360,7 +382,7 @@ export async function processLineWebhook(
       else if (outcome === "failed") counts.failed += 1;
       else counts.ignored += 1;
     } catch (error: unknown) {
-      if (archiveErrorIgnored(error)) return;
+      if (await archiveErrorIgnored(error)) return;
       counts.failed += 1;
       logEventFailure(
         "Failed to process a LINE chat message.",
@@ -384,7 +406,8 @@ export async function processLineWebhook(
         try {
           if (session.translationStatus === "pending") await session.translation(counts.failed > failedBefore ? "service_error" : "skipped");
           await session.complete();
-        } catch {dependencies.logger.error("DEV event completion unavailable.", {reason: "operation_completion_error", operationId: session.operationId});}
+        } catch (error) {dependencies.logger.error("DEV event completion unavailable.", {reason: "operation_completion_error", operationId: session.operationId,
+          ...safeEventFailureDiagnostic(error, dependencies.receivedAtMs, dependencies.deadlineAtMs)});}
       }
       if (original && (!dependencies.archiveStore || translationRecordStarted)) {
         if (counts.failed > failedBefore && trace.deliveryStatus !== "failed") {trace.outcome = "failed"; trace.reason ??= "event_processing_error";}
@@ -493,6 +516,12 @@ async function processGroupTextMessage(
   const text = event.message.text;
   const command = text.trim();
   const conversationId = event.source.groupId;
+
+  if (dependencies.databaseWritesPaused && (RECORDING_COMMANDS.includes(command) || isSettingsChangeCommand(command))) {
+    await dependencies.replier.replyText(event.replyToken, canChangeSettings(event, dependencies.ownerUserId) ?
+      "🚧 測試期間已暫停資料庫寫入，設定未變更。" : UNAUTHORIZED_MESSAGE);
+    return "processed";
+  }
 
   if (RECORDING_COMMANDS.includes(command)) {
     if (!dependencies.qualityStore) return "ignored";
@@ -672,16 +701,21 @@ async function reportTranslationFailure(
     messageId: event.message.id, messageType: event.message.type,
     sourceText, translationMode, ...languagePair, stage, reason,
   };
-  dependencies.logger.error("LINE message processing failed.", {webhookEventId: event.webhookEventId, stage, reason});
-  // Start independently so a slow/unavailable database cannot postpone the LINE reply.
+  dependencies.logger.error("LINE message processing failed.", {webhookEventId: event.webhookEventId, stage, reason,
+    ...(error instanceof SolServiceError && error.storage ? {storageOperation: error.storage.operation, storageErrorKind: error.storage.kind, storageElapsedMs: error.storage.elapsedMs} : {})});
+  // Attempt the visible failure reply before writing the optional failure record.
   assertDeadlineActive();
-  const results = await Promise.allSettled([
-    dependencies.solReviewEnabled ? withinTime(() => dependencies.failureStore.save(structuredClone(record)), remainingTimeout(dependencies.deadlineAtMs, 2000)) : Promise.resolve().then(() => dependencies.failureStore.save(record)),
+  const replies = await Promise.allSettled([
     Promise.resolve().then(() => dependencies.replier.replyText(event.replyToken, TRANSLATION_FAILURE_REPLY)),
   ]);
-  if (results[1].status === "rejected" && (results[1].reason instanceof ArchivePersistenceError || results[1].reason instanceof ArchiveRedactedError)) throw results[1].reason;
-  if (results[0].status === "rejected") dependencies.logger.error("Failed to save translation failure.", {webhookEventId: event.webhookEventId, reason: "failure_store_error"});
-  if (results[1].status === "rejected") dependencies.logger.error("Failed to deliver translation failure symbol.", {webhookEventId: event.webhookEventId, reason: "line_reply_error"});
+  const reply = replies[0]!;
+  if (reply.status === "rejected" && (reply.reason instanceof ArchivePersistenceError || reply.reason instanceof ArchiveRedactedError)) throw reply.reason;
+  const saved = await Promise.allSettled([Promise.resolve().then(() => dependencies.solReviewEnabled ?
+    withinTime(() => dependencies.failureStore.save(structuredClone(record)), remainingTimeout(dependencies.deadlineAtMs, 2000)) : dependencies.failureStore.save(record))]);
+  if (saved[0]!.status === "rejected") dependencies.logger.error("Failed to save translation failure.", {webhookEventId: event.webhookEventId, reason: "failure_store_error",
+    ...safeEventFailureDiagnostic(saved[0]!.reason, dependencies.receivedAtMs, dependencies.deadlineAtMs)});
+  if (reply.status === "rejected") dependencies.logger.error("Failed to deliver translation failure symbol.", {webhookEventId: event.webhookEventId, reason: "line_reply_error",
+    ...safeEventFailureDiagnostic(reply.reason, dependencies.receivedAtMs, dependencies.deadlineAtMs)});
   return "failed";
 }
 
@@ -691,9 +725,10 @@ async function reviewContext(event: GroupTextMessageEvent | GroupAudioMessageEve
   requestTimeout(dependencies.deadlineAtMs);
   const quoted = (event.message as {quotedMessageId?: unknown}).quotedMessageId;
   let quoteContext: QuoteContext = {status: typeof quoted === "string" && quoted ? "unknown" : "not_quoted"};
-  if (typeof quoted === "string" && quoted && dependencies.qualityStore?.getQuotedOriginal) {
+  const readQuotedOriginal = dependencies.readQuotedOriginal ?? dependencies.qualityStore?.getQuotedOriginal?.bind(dependencies.qualityStore);
+  if (typeof quoted === "string" && quoted && readQuotedOriginal) {
     try {
-      const value = await withinTime(() => dependencies.qualityStore!.getQuotedOriginal!(event.source.groupId, quoted),
+      const value = await withinTime(() => readQuotedOriginal(event.source.groupId, quoted),
         requestTimeout(dependencies.deadlineAtMs, 2000));
       // Never accept an oversized, malformed or truncated context from a port.
       if (value.status === "known" && typeof value.text === "string" && value.text.trim() && value.text.length <= 2000) quoteContext = {status: "known", text: value.text};
@@ -796,12 +831,13 @@ function formatModeLabel(translationMode: TranslationMode): string {
 function logEventFailure(
   message: string,
   webhookEventId: string | undefined,
-  _error: unknown,
+  error: unknown,
   dependencies: WebhookDependencies,
 ): void {
   dependencies.logger.error(message, {
     webhookEventId,
     error: "event_processing_error",
+    ...safeEventFailureDiagnostic(error, dependencies.receivedAtMs, dependencies.deadlineAtMs),
   });
 }
 

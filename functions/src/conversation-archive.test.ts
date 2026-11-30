@@ -2,7 +2,7 @@ import {createHmac} from "node:crypto";
 import {Readable} from "node:stream";
 import type {Firestore} from "firebase-admin/firestore";
 import {describe, it, expect, vi} from "vitest";
-import {ARCHIVE_EVENTS, ARCHIVE_MESSAGES, ARCHIVE_JOBS, ARCHIVE_CONFIG, ARCHIVE_VERSION, archiveMessageKey, captureArchiveEvent, ArchivePersistenceError, type ConversationArchiveStore} from "./conversation-archive.js";
+import {ARCHIVE_EVENTS, ARCHIVE_MESSAGES, ARCHIVE_JOBS, ARCHIVE_CONFIG, ARCHIVE_VERSION, archiveMessageKey, captureArchiveEvent, ArchivePersistenceError, ArchiveRedactedError, type ConversationArchiveStore} from "./conversation-archive.js";
 import {FirestoreConversationArchiveStore} from "./conversation-archive-store.js";
 import {processArchiveJob, ArchiveContentUnavailable, LineArchiveContentSource, type ArchiveObjectStore} from "./conversation-archive-worker.js";
 import {FirestoreTranslationQualityStore, QUALITY_MESSAGES_COLLECTION, QUALITY_CONFIG_PATH} from "./translation-quality-store.js";
@@ -27,6 +27,7 @@ class ArchiveDb {
         getAll: async (...refs: any[]) => {if (wrote) throw Error("read after write"); return refs.map(ref => this.snapshot(ref.path));},
         create: (ref: any, data: any) => {wrote = true; if (this.rows.has(ref.path)) throw Error("already exists"); const value = structuredClone(data); writes.push(() => this.rows.set(ref.path, value));},
         set: (ref: any, data: any, options?: any) => {wrote = true; const value = structuredClone(data); writes.push(() => this.rows.set(ref.path, options?.merge ? {...this.rows.get(ref.path), ...value} : value));},
+        update: (ref: any, data: any) => {wrote = true; if (!this.rows.has(ref.path)) throw Error("not found"); const value = structuredClone(data); writes.push(() => this.rows.set(ref.path, {...this.rows.get(ref.path), ...value}));},
         delete: (ref: any) => {wrote = true; writes.push(() => this.rows.delete(ref.path));}};
       const result = await run(tx); if (this.fail) throw Error("db unavailable"); writes.forEach(write => write()); return result;});
     this.tail = task.catch(() => {}); return task;
@@ -45,6 +46,17 @@ function setup() {
 const unsend = (messageId: string, id = "unsend"): any => ({type: "unsend", webhookEventId: id, timestamp: 1791945001000, source: {type: "group", groupId: group}, unsend: {messageId}});
 
 describe("conversation storage", () => {
+  it.each([
+    [undefined, "archive_config_missing"],
+    [{enabled: false, version: ARCHIVE_VERSION, startedAt: new Date(0)}, "archive_config_disabled"],
+    [{enabled: true, version: "old", startedAt: new Date(0)}, "archive_config_version_mismatch"],
+    [{enabled: true, version: ARCHIVE_VERSION}, "archive_config_started_at_invalid"],
+  ])("identifies an unusable archive configuration safely: %s", async (config, reason) => {
+    const t = setup();
+    if (config) t.db.rows.set(ARCHIVE_CONFIG, config); else t.db.rows.delete(ARCHIVE_CONFIG);
+    await expect(t.store.capture(event(), "owner")).rejects.toMatchObject({name: "ArchivePersistenceError", reason});
+    expect(t.docs(ARCHIVE_EVENTS)).toHaveLength(0);
+  });
   it("projects message metadata without tokens, including all supported types", async () => {
     for (const type of ["text", "image", "audio", "video", "file", "sticker", "location"]) {
       const input = event(); input.message.type = type; input.message.mention = {mentionees: [{userId: "member", index: 0, length: 2}]};
@@ -168,6 +180,57 @@ describe("archive-first webhook", () => {
   it("failed source admission returns 503 without translation or LINE calls", async () => {
     const t = webhook(); t.db.fail = true; expect((await t.call([event()])).status).toBe(503); expect(t.translator.translate).not.toHaveBeenCalled(); expect(t.dependencies.replier.replyText).not.toHaveBeenCalled();
   });
+  it("missing archive configuration sends one fenced failure notice and never translates", async () => {
+    const t = webhook(); t.db.rows.delete(ARCHIVE_CONFIG);
+    t.dependencies.eventOperationStore = new FirestoreDevEventOperationStore(t.db as unknown as Firestore, "line-auto-translate-bot-dev");
+    const input = event();
+    expect((await t.call([input])).status).toBe(503);
+    expect((await t.call([input])).status).toBe(503);
+    expect(t.dependencies.replier.replyText).toHaveBeenCalledExactlyOnceWith("do-not-store", "🚧", undefined, expect.any(Number));
+    expect(t.translator.translate).not.toHaveBeenCalled();
+    expect(t.dependencies.logger.error).toHaveBeenCalledWith("Conversation admission failed.", {reason: "archive_store_error", cause: "archive_config_missing"});
+    expect(t.docs("lineDevEventOperations")[0]).toMatchObject({deliveryStatus: "sent", translationStatus: "service_error", telemetry: {reason: "archive_store_error"}});
+    expect(t.docs(ARCHIVE_EVENTS)).toHaveLength(0);
+  });
+  it("source admission errors omit exception bodies from diagnostics", async () => {
+    const t = webhook(); vi.spyOn(t.store, "capture").mockRejectedValue(Object.assign(Error("private credentials and source body"), {code: 14}));
+    await t.call([event()]);
+    expect(t.dependencies.logger.error).toHaveBeenCalledWith("Conversation admission failed.", {reason: "archive_store_error", cause: "archive_store_exception", errorCode: 14});
+    expect(JSON.stringify(vi.mocked(t.dependencies.logger.error).mock.calls)).not.toContain("private credentials");
+  });
+  it("an unsent message suppresses the archive failure notice", async () => {
+    const t = webhook(), input = event(); t.db.rows.delete(ARCHIVE_CONFIG);
+    t.db.rows.set(ARCHIVE_MESSAGES + "/" + archiveMessageKey(group, input.message.id), {redacted: true});
+    t.dependencies.eventOperationStore = new FirestoreDevEventOperationStore(t.db as unknown as Firestore, "line-auto-translate-bot-dev");
+    expect((await t.call([input])).status).toBe(503);
+    expect(t.dependencies.replier.replyText).not.toHaveBeenCalled();
+    expect(t.dependencies.logger.info).toHaveBeenCalledWith(expect.any(String), {reason: "archive_failure_reply_redacted"});
+  });
+  it("unavailable operation fencing blocks an unsafe archive failure notice", async () => {
+    const t = webhook(); t.db.fail = true;
+    t.dependencies.eventOperationStore = new FirestoreDevEventOperationStore(t.db as unknown as Firestore, "line-auto-translate-bot-dev");
+    expect((await t.call([event()])).status).toBe(503);
+    expect(t.dependencies.replier.replyText).not.toHaveBeenCalled();
+    expect(t.dependencies.logger.error).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({reason: "archive_failure_reply_error", stage: "claim"}));
+  });
+  it("a translation-original write failure sends the notice using the already claimed session", async () => {
+    const t = webhook();
+    const operations = new FirestoreDevEventOperationStore(t.db as unknown as Firestore, "line-auto-translate-bot-dev");
+    const claim = vi.spyOn(operations, "claim"); t.dependencies.eventOperationStore = operations;
+    vi.spyOn(t.dependencies.qualityStore!, "saveOriginal").mockRejectedValue(Error("write unavailable"));
+    expect((await t.call([event()])).status).toBe(503);
+    expect(claim).toHaveBeenCalledOnce(); expect(t.translator.translate).not.toHaveBeenCalled();
+    expect(t.dependencies.replier.replyText).toHaveBeenCalledExactlyOnceWith("do-not-store", "🚧", undefined, expect.any(Number));
+    expect(t.docs("lineDevEventOperations")[0]).toMatchObject({deliveryStatus: "sent", completedAt: expect.any(String)});
+  });
+  it("uncertain LINE delivery does not trigger a second archive failure reply", async () => {
+    const t = webhook(); t.db.rows.delete(ARCHIVE_CONFIG);
+    t.dependencies.eventOperationStore = new FirestoreDevEventOperationStore(t.db as unknown as Firestore, "line-auto-translate-bot-dev");
+    vi.mocked(t.dependencies.replier.replyText).mockRejectedValue(Error("unknown LINE result"));
+    await t.call([event()]); await t.call([event()]);
+    expect(t.dependencies.replier.replyText).toHaveBeenCalledOnce();
+    expect(t.docs("lineDevEventOperations")[0]).toMatchObject({deliveryStatus: "delivery_unknown"});
+  });
   it("audio translation-original save failure uses the same 503 classification as text", async () => {
     const t = webhook(); vi.mocked(t.dependencies.settingsStore.getSettings).mockResolvedValue({recordingEnabled: true, textTranslationEnabled: true, audioTranscriptionEnabled: true, translationMode: "zh-en"});
     vi.mocked(t.dependencies.audioContentLoader.getMessageContent).mockResolvedValue(Buffer.from("synthetic")); vi.mocked(t.dependencies.transcriber.transcribe).mockResolvedValue({text: "請確認標籤。"});
@@ -176,7 +239,7 @@ describe("archive-first webhook", () => {
     expect((await t.call([input])).status).toBe(503); expect(t.translator.translate).not.toHaveBeenCalled(); expect(t.dependencies.replier.replyText).not.toHaveBeenCalled();
   });
   it("join reply preparation fails closed with 503 before LINE is called", async () => {
-    const t = webhook(); vi.spyOn(t.store, "prepareReply").mockRejectedValue(new ArchivePersistenceError());
+    const t = webhook(); vi.spyOn(t.store, "assertReplyAllowed").mockRejectedValue(new ArchivePersistenceError());
     expect((await t.call([{...event(), type: "join"}])).status).toBe(503); expect(t.dependencies.replier.replyText).not.toHaveBeenCalled();
   });
   it("Sol deadline and operation wrappers preserve the native reply observer and message IDs", async () => {
